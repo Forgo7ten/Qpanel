@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qpanel"
+version = "1.0.0"
+description = "QPanel — Multi-user Quote & Quant Indicator Monitoring Panel"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.30,<1",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.6,<3",
+    "sqlalchemy[asyncio]>=2.0.36,<3",
+    "alembic>=1.14,<2",
+    "asyncpg>=0.30,<1",
+    "aiosqlite>=0.20,<1",
+    "redis>=5.2,<6",
+    "httpx>=0.27,<1",
+    "argon2-cffi>=23.1,<26",
+    "cryptography>=43,<47",
+    "numpy>=2.0,<3",
+    "lark>=1.2,<2",
+    "pypinyin>=0.53,<1",
+    "eltdx==3.2.2",
+]
+
+[project.optional-dependencies]
+aux = ["akshare>=1.15"]
+dev = [
+    "pytest>=8.3,<9",
+    "pytest-asyncio>=0.24,<1",
+    "ruff>=0.8,<1",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501", "B008"]

@@ -1,0 +1,1 @@
+"""QPanel test suite."""
