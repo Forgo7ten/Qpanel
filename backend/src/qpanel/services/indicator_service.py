@@ -273,7 +273,7 @@ class IndicatorService:
             else infer_price_decimals(asset_type, none_1d or ())
         )
 
-        if col_type == "QUOTE" or ind_key == "TTM_YIELD":
+        if ind_key == "TTM_YIELD":
             ttm_cash_val = finite_or_none(ttm_info.get("ttm_cash"), 4)
             cash_str = f"{ttm_cash_val:.4f}".rstrip("0").rstrip(".") if ttm_cash_val else ""
             badge_str = f"派息 {cash_str}" if cash_str and ttm_cash_val else "无派息"
@@ -316,11 +316,15 @@ class IndicatorService:
         spec_sig = hashlib.md5(
             json.dumps(column_spec, sort_keys=True, ensure_ascii=True).encode("utf-8")
         ).hexdigest()[:12]
-        cache_key = f"ind:{security_uid}:{tf.value}:{adj.value}:{spec_sig}:v{data_version}:{bar_sig}"
+        cache_key = f"ind:{security_uid}:{tf.value}:{adj.value}:{spec_sig}:v{data_version}"
 
         cached = await self._cache.get_json(cache_key)
-        if cached is not None:
-            return cached
+        if (
+            isinstance(cached, dict)
+            and cached.get("sig") == bar_sig
+            and isinstance(cached.get("cell"), dict)
+        ):
+            return cached["cell"]
 
         none_1d = bars_memo.get((security_uid, Timeframe.DAY, AdjustMode.NONE))
         ctx = bars_to_eval_context(
@@ -372,7 +376,9 @@ class IndicatorService:
             cell = {"primary": None, "badge": "未知指标", "tone": "neutral"}
 
         clean_cell = sanitize_json_payload(cell)
-        await self._cache.set_json(cache_key, clean_cell, ttl_sec=600)
+        await self._cache.set_json(
+            cache_key, {"sig": bar_sig, "cell": clean_cell}, ttl_sec=600
+        )
         return clean_cell
 
     async def build_chart_bundle(

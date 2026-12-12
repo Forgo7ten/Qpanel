@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,6 +21,7 @@ from qpanel.domain.models import RegistrationMode, UserRole
 SETTING_REGISTRATION_MODE = "registration_mode"
 SETTING_QUOTAS = "user_quotas"
 SETTING_SYNC_INTERVAL = "intraday_sync_interval_sec"
+SYSTEM_SETTINGS_CACHE_TTL_SEC = 5.0
 
 
 class AuthError(ValueError):
@@ -53,6 +55,7 @@ class AuthService:
         self._clock = clock
         self._passwords = password_manager or PasswordManager()
         self._reg_lock = asyncio.Lock()
+        self._sys_settings_cache: tuple[float, dict[str, Any]] | None = None
 
     async def bootstrap_preset_admin_if_configured(self) -> None:
         """Create initial ADMIN from environment variables when the user table is empty."""
@@ -93,21 +96,40 @@ class AuthService:
                 "registration_mode": mode.value,
             }
 
+    def _invalidate_system_settings_cache(self) -> None:
+        self._sys_settings_cache = None
+
     async def get_system_settings(self) -> dict[str, Any]:
+        now_mono = time.monotonic()
+        cached = self._sys_settings_cache
+        if cached is not None and now_mono < cached[0]:
+            snap = cached[1]
+            return {
+                "registration_mode": snap["registration_mode"],
+                "quotas": dict(snap["quotas"]),
+                "intraday_sync_interval_sec": snap["intraday_sync_interval_sec"],
+            }
+
         async with self._session_factory() as session:
             mode = await self._read_registration_mode(session)
             quotas = await self._read_quotas(session)
             interval_row = await session.get(SystemSetting, SETTING_SYNC_INTERVAL)
-            interval = self._settings.intraday_sync_interval_sec
+            interval = max(3, min(3600, int(self._settings.intraday_sync_interval_sec)))
             if interval_row is not None:
                 try:
-                    interval = max(30, min(3600, int(interval_row.value_json)))
+                    interval = max(3, min(3600, int(interval_row.value_json)))
                 except (TypeError, ValueError):
-                    interval = self._settings.intraday_sync_interval_sec
-            return {
+                    interval = max(3, min(3600, int(self._settings.intraday_sync_interval_sec)))
+            payload = {
                 "registration_mode": mode.value,
-                "quotas": quotas,
+                "quotas": dict(quotas),
                 "intraday_sync_interval_sec": interval,
+            }
+            self._sys_settings_cache = (time.monotonic() + SYSTEM_SETTINGS_CACHE_TTL_SEC, payload)
+            return {
+                "registration_mode": payload["registration_mode"],
+                "quotas": dict(payload["quotas"]),
+                "intraday_sync_interval_sec": payload["intraday_sync_interval_sec"],
             }
 
     async def get_user_quotas(self) -> dict[str, int]:
@@ -137,9 +159,10 @@ class AuthService:
                         current[k] = int(quotas[k])
                 await self._upsert_setting(session, SETTING_QUOTAS, current, now)
             if intraday_sync_interval_sec is not None:
-                bounded = max(30, min(3600, int(intraday_sync_interval_sec)))
+                bounded = max(3, min(3600, int(intraday_sync_interval_sec)))
                 await self._upsert_setting(session, SETTING_SYNC_INTERVAL, bounded, now)
             await session.commit()
+        self._invalidate_system_settings_cache()
         return await self.get_system_settings()
 
     async def register_user(

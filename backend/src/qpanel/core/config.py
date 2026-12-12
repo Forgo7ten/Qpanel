@@ -57,8 +57,8 @@ class QPanelSettings(BaseSettings):
     init_admin_password: str = ""
 
     # Sync & Market Data
-    intraday_sync_interval_sec: int = 180
-    manual_refresh_cooldown_sec: int = 30
+    intraday_sync_interval_sec: int = Field(default=3, ge=3, le=3600)
+    manual_refresh_cooldown_sec: int = Field(default=3, ge=1, le=300)
     tdx_pool_workers: int = 4
     tdx_timeout_sec: float = 15.0
     tdx_hosts_csv: str = ""

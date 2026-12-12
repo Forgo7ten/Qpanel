@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time as time_mod
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -110,6 +111,13 @@ class SyncService:
         self._symbol_locks: dict[str, asyncio.Lock] = {}
         self._calendar_memo: dict[date, tuple[float, bool]] = {}
         self._minutes_memo: dict[str, tuple[float, list[KlineBarData]]] = {}
+        self._last_sync_all_failed: bool = False
+        self._quote_fingerprints: dict[
+            str, tuple[date, Decimal, Decimal, Decimal, Decimal, Decimal, Decimal | None]
+        ] = {}
+        self._persisted_bars_cache: OrderedDict[
+            tuple[int, Timeframe, AdjustMode], tuple[int, int, tuple[KlineBarData, ...]]
+        ] = OrderedDict()
 
     def _get_symbol_lock(self, uid: str) -> asyncio.Lock:
         lock = self._symbol_locks.get(uid)
@@ -117,6 +125,28 @@ class SyncService:
             lock = asyncio.Lock()
             self._symbol_locks[uid] = lock
         return lock
+
+    @property
+    def last_sync_all_failed(self) -> bool:
+        return self._last_sync_all_failed
+
+    @staticmethod
+    def _quote_fingerprint(
+        q: QuoteTick,
+    ) -> tuple[date, Decimal, Decimal, Decimal, Decimal, Decimal, Decimal | None]:
+        return (q.trade_date, q.price, q.open, q.high, q.low, q.volume, q.amount)
+
+    def _store_persisted_bars_cache(
+        self,
+        key: tuple[int, Timeframe, AdjustMode],
+        data_version: int,
+        fetched_limit: int,
+        bars: tuple[KlineBarData, ...],
+    ) -> None:
+        self._persisted_bars_cache[key] = (data_version, fetched_limit, bars)
+        self._persisted_bars_cache.move_to_end(key)
+        while len(self._persisted_bars_cache) > 2400:
+            self._persisted_bars_cache.popitem(last=False)
 
     @property
     def sync_status(self) -> dict[str, Any]:
@@ -347,36 +377,50 @@ class SyncService:
             return {}
 
         uids = list(dict.fromkeys(security_uids))
-        all_quotes: dict[str, QuoteTick] = {}
-        had_error = False
-        for idx in range(0, len(uids), 80):
-            chunk = uids[idx : idx + 80]
-            try:
-                batch = await self._router.fetch_quotes(chunk)
-                all_quotes.update(batch)
-            except Exception as exc:
-                had_error = True
-                logger.warning("Intraday quote chunk sync degraded: %s", exc)
+        try:
+            all_quotes = await self._router.fetch_quotes(uids)
+            had_error = False
+        except Exception as exc:
+            all_quotes = {}
+            had_error = True
+            logger.warning("Intraday quote batch sync degraded: %s", exc)
 
         if had_error and not all_quotes:
+            self._last_sync_all_failed = True
             self._sync_degraded_message = "行情源连接重试中，当前展示最近缓存数据"
             return {}
 
+        self._last_sync_all_failed = False
         self._sync_degraded_message = "部分标的快照重试中" if had_error else ""
-        self._last_intraday_sync_at = self._clock.now_utc()
+        now_utc = self._clock.now_utc()
+        self._last_intraday_sync_at = now_utc
 
+        if len(self._quote_fingerprints) > 4096:
+            self._quote_fingerprints = {
+                k: v for k, v in self._quote_fingerprints.items() if v[0] == today_sh
+            }
+
+        changed_uids: list[str] = []
+        changed_payloads: dict[str, Any] = {}
         for uid, quote in all_quotes.items():
-            await self._cache.set_json(
-                f"quote:{uid}",
-                self._serialize_quote(quote),
-                ttl_sec=60 * 60 * 18,
-            )
+            fp = self._quote_fingerprint(quote)
+            if force or self._quote_fingerprints.get(uid) != fp:
+                self._quote_fingerprints[uid] = fp
+                changed_uids.append(uid)
+                changed_payloads[f"quote:{uid}"] = self._serialize_quote(quote)
+
+        if changed_payloads:
+            await self._cache.set_json_many(changed_payloads, ttl_sec=60 * 60 * 18)
+
+        if not changed_uids and not force:
+            return all_quotes
 
         if all_quotes:
+            broadcast_uids = tuple(changed_uids) if changed_uids else tuple(all_quotes.keys())
             await self._events.publish(
                 QuotesSyncedEvent(
-                    security_uids=tuple(all_quotes.keys()),
-                    observed_at=self._clock.now_utc(),
+                    security_uids=broadcast_uids,
+                    observed_at=now_utc,
                 )
             )
         return all_quotes
@@ -388,9 +432,16 @@ class SyncService:
         return self._deserialize_quote(raw)
 
     async def get_cached_quotes_batch(self, security_uids: Sequence[str]) -> dict[str, QuoteTick | None]:
-        out: dict[str, QuoteTick | None] = {}
-        for uid in security_uids:
-            out[uid] = await self.get_cached_quote(uid)
+        if not security_uids:
+            return {}
+        unique_uids = list(dict.fromkeys(security_uids))
+        key_to_uid = {f"quote:{uid}": uid for uid in unique_uids}
+        raw_map = await self._cache.get_json_many(list(key_to_uid.keys()))
+        out: dict[str, QuoteTick | None] = {uid: None for uid in unique_uids}
+        for ckey, uid in key_to_uid.items():
+            raw = raw_map.get(ckey)
+            if isinstance(raw, dict):
+                out[uid] = self._deserialize_quote(raw)
         return out
 
     def _merge_intraday_into_bars(
@@ -612,20 +663,26 @@ class SyncService:
         security_uids: Sequence[str],
         *,
         limit: int = 240,
+        use_cache: bool = True,
     ) -> dict[str, list[KlineBarData]]:
-        """Load today's 1-minute fenshi series (with Tongdaxin official intraday avg_price) with 20s memo."""
+        """Load today's 1-minute fenshi series with adaptive short-TTL memo (10s/15s/20s by batch size)."""
         unique_uids = [parse_security_uid(u)[2] for u in dict.fromkeys(security_uids)]
         if not unique_uids:
             return {}
+        batch_size = len(unique_uids)
+        ttl_sec = 10.0 if batch_size <= 20 else (15.0 if batch_size <= 80 else 20.0)
         now_mono = time_mod.monotonic()
         out: dict[str, list[KlineBarData]] = {}
         missing: list[str] = []
-        for u in unique_uids:
-            cached = self._minutes_memo.get(u)
-            if cached is not None and (now_mono - cached[0]) <= 20.0:
-                out[u] = cached[1][-limit:]
-            else:
-                missing.append(u)
+        if use_cache:
+            for u in unique_uids:
+                cached = self._minutes_memo.get(u)
+                if cached is not None and (now_mono - cached[0]) <= ttl_sec:
+                    out[u] = cached[1][-limit:]
+                else:
+                    missing.append(u)
+        else:
+            missing = list(unique_uids)
 
         if missing:
             try:
@@ -639,6 +696,10 @@ class SyncService:
                 logger.warning("Intraday 1m fenshi fetch failed: %s", exc)
                 fetched = {}
             ts = time_mod.monotonic()
+            if len(self._minutes_memo) > 2048:
+                self._minutes_memo = {
+                    k: v for k, v in self._minutes_memo.items() if (ts - v[0]) <= 60.0
+                }
             for u in missing:
                 pts = list(fetched.get(u, ()))
                 if pts:
@@ -914,78 +975,118 @@ class SyncService:
             query_specs.add((Timeframe.DAY, AdjustMode.NONE))
 
         async with self._session_factory() as session:
-            sec_rows = (
-                await session.scalars(select(Security).where(Security.security_uid.in_(unique_uids)))
-            ).all()
-            if not sec_rows:
-                return result
-            uid_by_id = {s.id: s.security_uid for s in sec_rows}
-            sec_ids = list(uid_by_id.keys())
-            spec_tuples = [(tf.value, adj.value) for tf, adj in query_specs]
-
-            rn = (
-                func.row_number()
-                .over(
-                    partition_by=(KlineBar.security_id, KlineBar.timeframe, KlineBar.adjust_mode),
-                    order_by=KlineBar.bar_date.desc(),
-                )
-                .label("rn")
-            )
-            subq = (
-                select(
-                    KlineBar.security_id,
-                    KlineBar.timeframe,
-                    KlineBar.adjust_mode,
-                    KlineBar.bar_date,
-                    KlineBar.open,
-                    KlineBar.high,
-                    KlineBar.low,
-                    KlineBar.close,
-                    KlineBar.volume,
-                    KlineBar.amount,
-                    rn,
-                )
-                .where(
-                    KlineBar.security_id.in_(sec_ids),
-                    tuple_(KlineBar.timeframe, KlineBar.adjust_mode).in_(spec_tuples),
-                )
-                .subquery()
-            )
-            bar_rows = (
+            sec_meta_rows = (
                 await session.execute(
-                    select(subq)
-                    .where(subq.c.rn <= limit)
-                    .order_by(
-                        subq.c.security_id.asc(),
-                        subq.c.timeframe.asc(),
-                        subq.c.adjust_mode.asc(),
-                        subq.c.bar_date.asc(),
+                    select(Security.id, Security.security_uid, Security.data_version).where(
+                        Security.security_uid.in_(unique_uids)
                     )
                 )
             ).all()
+            if not sec_meta_rows:
+                return result
 
-        persisted: dict[tuple[str, Timeframe, AdjustMode], list[KlineBarData]] = {
-            (u, tf, adj): [] for u in unique_uids for tf, adj in query_specs
-        }
-        for r in bar_rows:
-            u = uid_by_id[r.security_id]
-            tf = Timeframe(r.timeframe)
-            adj = AdjustMode(r.adjust_mode)
-            persisted[(u, tf, adj)].append(
-                KlineBarData(
-                    security_uid=u,
-                    timeframe=tf,
-                    adjust_mode=adj,
-                    bar_date=r.bar_date,
-                    open=r.open,
-                    high=r.high,
-                    low=r.low,
-                    close=r.close,
-                    volume=r.volume,
-                    amount=r.amount,
-                    is_intraday_dynamic=False,
+            uid_by_id: dict[int, str] = {}
+            ver_by_id: dict[int, int] = {}
+            for sid, suid, dver in sec_meta_rows:
+                uid_by_id[int(sid)] = str(suid)
+                ver_by_id[int(sid)] = int(dver)
+
+            persisted: dict[tuple[str, Timeframe, AdjustMode], list[KlineBarData]] = {
+                (u, tf, adj): [] for u in unique_uids for tf, adj in query_specs
+            }
+            missing_pairs: list[tuple[int, Timeframe, AdjustMode]] = []
+            for sid, suid in uid_by_id.items():
+                cur_ver = ver_by_id[sid]
+                for tf, adj in query_specs:
+                    ckey = (sid, tf, adj)
+                    cached_entry = self._persisted_bars_cache.get(ckey)
+                    if cached_entry is not None:
+                        c_ver, c_limit, c_bars = cached_entry
+                        if c_ver == cur_ver and (c_limit >= limit or len(c_bars) < c_limit):
+                            self._persisted_bars_cache.move_to_end(ckey)
+                            persisted[(suid, tf, adj)] = list(c_bars[-limit:])
+                            continue
+                    missing_pairs.append(ckey)
+
+            if missing_pairs:
+                fetch_limit = max(limit, 520)
+                missing_sec_ids = list({sid for sid, _tf, _adj in missing_pairs})
+                missing_spec_tuples = list({(tf.value, adj.value) for _sid, tf, adj in missing_pairs})
+
+                rn = (
+                    func.row_number()
+                    .over(
+                        partition_by=(KlineBar.security_id, KlineBar.timeframe, KlineBar.adjust_mode),
+                        order_by=KlineBar.bar_date.desc(),
+                    )
+                    .label("rn")
                 )
-            )
+                subq = (
+                    select(
+                        KlineBar.security_id,
+                        KlineBar.timeframe,
+                        KlineBar.adjust_mode,
+                        KlineBar.bar_date,
+                        KlineBar.open,
+                        KlineBar.high,
+                        KlineBar.low,
+                        KlineBar.close,
+                        KlineBar.volume,
+                        KlineBar.amount,
+                        rn,
+                    )
+                    .where(
+                        KlineBar.security_id.in_(missing_sec_ids),
+                        tuple_(KlineBar.timeframe, KlineBar.adjust_mode).in_(missing_spec_tuples),
+                    )
+                    .subquery()
+                )
+                bar_rows = (
+                    await session.execute(
+                        select(subq)
+                        .where(subq.c.rn <= fetch_limit)
+                        .order_by(
+                            subq.c.security_id.asc(),
+                            subq.c.timeframe.asc(),
+                            subq.c.adjust_mode.asc(),
+                            subq.c.bar_date.asc(),
+                        )
+                    )
+                ).all()
+
+                fetched_by_key: dict[tuple[int, Timeframe, AdjustMode], list[KlineBarData]] = {
+                    pair: [] for pair in missing_pairs
+                }
+                for r in bar_rows:
+                    sid = int(r.security_id)
+                    tf = Timeframe(r.timeframe)
+                    adj = AdjustMode(r.adjust_mode)
+                    pair = (sid, tf, adj)
+                    if pair not in fetched_by_key:
+                        continue
+                    u = uid_by_id[sid]
+                    fetched_by_key[pair].append(
+                        KlineBarData(
+                            security_uid=u,
+                            timeframe=tf,
+                            adjust_mode=adj,
+                            bar_date=r.bar_date,
+                            open=r.open,
+                            high=r.high,
+                            low=r.low,
+                            close=r.close,
+                            volume=r.volume,
+                            amount=r.amount,
+                            is_intraday_dynamic=False,
+                        )
+                    )
+
+                for (sid, tf, adj), b_list in fetched_by_key.items():
+                    suid = uid_by_id[sid]
+                    self._store_persisted_bars_cache(
+                        (sid, tf, adj), ver_by_id[sid], fetch_limit, tuple(b_list)
+                    )
+                    persisted[(suid, tf, adj)] = list(b_list[-limit:])
 
         if not include_intraday:
             for u in unique_uids:
@@ -1220,6 +1321,7 @@ class SyncService:
             cached_q = await self.get_cached_quote(uid)
             if cached_q is not None and new_qfq_1d[-1].bar_date >= cached_q.trade_date and self._clock.is_cn_after_close():
                 await self._cache.delete_prefix(f"quote:{uid}")
+                self._quote_fingerprints.pop(uid, None)
 
             if needs_qfq_rebase:
                 await self._events.publish(QfqRebasedEvent(security_uid=uid, new_factor_hash=factor_hash))
@@ -1372,6 +1474,7 @@ class SyncService:
                     and after_close
                 ):
                     await self._cache.delete_prefix(f"quote:{uid}")
+                    self._quote_fingerprints.pop(uid, None)
                 if (not after_close) or (not has_today_active_quote) or qfq_1d[-1].bar_date >= today_sh:
                     succeeded.append(uid)
 

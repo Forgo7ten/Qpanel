@@ -62,6 +62,12 @@ export function App() {
 
   const toastTimerRef = useRef<number | null>(null);
   const tableReqSeqRef = useRef(0);
+  const activeGroupIdRef = useRef<number | null>(null);
+  const globalAdjustRef = useRef<AdjustMode>("qfq");
+  const foregroundInFlightRef = useRef(0);
+  const silentInFlightRef = useRef(false);
+  const silentPendingRef = useRef(false);
+  const hiddenDirtyRef = useRef(false);
 
   const showToast = useCallback((msg: string, isError = false, durationMs = 4000) => {
     if (toastTimerRef.current !== null) {
@@ -76,6 +82,10 @@ export function App() {
 
   const resetWorkspaceState = useCallback(() => {
     tableReqSeqRef.current += 1;
+    activeGroupIdRef.current = null;
+    globalAdjustRef.current = "qfq";
+    silentPendingRef.current = false;
+    hiddenDirtyRef.current = false;
     setUser(null);
     setActiveNav("watch");
     setActiveGroupId(null);
@@ -106,27 +116,90 @@ export function App() {
     document.documentElement.setAttribute("data-color-scheme", scheme);
   }, [user?.preferences.theme, user?.preferences.color_scheme]);
 
-  const loadWorkspace = useCallback(async (gid: number | null, adj?: AdjustMode) => {
+  const reloadTableOnly = useCallback(async () => {
+    if (!user) return;
     const seq = ++tableReqSeqRef.current;
-    setActiveGroupId(gid);
-    const data = await api.getWorkspaceBootstrap(gid, adj);
+    const res = await api.getWorkspaceTable(activeGroupIdRef.current, globalAdjustRef.current);
     if (seq !== tableReqSeqRef.current) return;
-    setUser(data.user);
-    setGroups(data.groups);
-    setFormulas(data.formulas);
-    setAlertTemplates(data.alert_templates);
-    setTableData(data.table);
-    setSortedRows(data.table.rows);
-    setGlobalAdjust(data.table.global_adjust);
+    setGroups(res.groups);
+    setTableData(res.table);
+  }, [user]);
+
+  const reloadTableOnlyRef = useRef(reloadTableOnly);
+  reloadTableOnlyRef.current = reloadTableOnly;
+
+  const triggerSilentTableRefresh = useCallback(() => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      hiddenDirtyRef.current = true;
+      return;
+    }
+    if (silentInFlightRef.current || foregroundInFlightRef.current > 0) {
+      silentPendingRef.current = true;
+      return;
+    }
+    silentInFlightRef.current = true;
+    const run = async () => {
+      try {
+        await reloadTableOnlyRef.current();
+      } catch {
+        // ignore transient silent refresh errors
+      } finally {
+        silentInFlightRef.current = false;
+        if (silentPendingRef.current && foregroundInFlightRef.current === 0) {
+          silentPendingRef.current = false;
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+            hiddenDirtyRef.current = true;
+          } else {
+            triggerSilentTableRefresh();
+          }
+        }
+      }
+    };
+    void run();
   }, []);
+
+  const finishForegroundLoad = useCallback(() => {
+    foregroundInFlightRef.current = Math.max(0, foregroundInFlightRef.current - 1);
+    if (foregroundInFlightRef.current === 0 && silentPendingRef.current) {
+      silentPendingRef.current = false;
+      triggerSilentTableRefresh();
+    }
+  }, [triggerSilentTableRefresh]);
+
+  const loadWorkspace = useCallback(
+    async (gid: number | null, adj?: AdjustMode) => {
+      const seq = ++tableReqSeqRef.current;
+      activeGroupIdRef.current = gid;
+      if (adj) globalAdjustRef.current = adj;
+      setActiveGroupId(gid);
+      foregroundInFlightRef.current += 1;
+      try {
+        const data = await api.getWorkspaceBootstrap(gid, adj);
+        if (seq !== tableReqSeqRef.current) return;
+        setUser(data.user);
+        setGroups(data.groups);
+        setFormulas(data.formulas);
+        setAlertTemplates(data.alert_templates);
+        setTableData(data.table);
+        setSortedRows(data.table.rows);
+        globalAdjustRef.current = data.table.global_adjust;
+        setGlobalAdjust(data.table.global_adjust);
+      } finally {
+        finishForegroundLoad();
+      }
+    },
+    [finishForegroundLoad]
+  );
 
   useEffect(() => {
     api
       .getMe()
       .then(async (me) => {
         setUser(me);
-        setGlobalAdjust(me.preferences.default_adjust || "qfq");
-        await loadWorkspace(null, me.preferences.default_adjust || "qfq");
+        const defAdj = me.preferences.default_adjust || "qfq";
+        globalAdjustRef.current = defAdj;
+        setGlobalAdjust(defAdj);
+        await loadWorkspace(null, defAdj);
       })
       .catch(() => {
         setUser(null);
@@ -134,27 +207,36 @@ export function App() {
       .finally(() => setBooting(false));
   }, [loadWorkspace]);
 
-  const reloadTableOnly = useCallback(async () => {
+  useEffect(() => {
     if (!user) return;
-    const seq = ++tableReqSeqRef.current;
-    const res = await api.getWorkspaceTable(activeGroupId, globalAdjust);
-    if (seq !== tableReqSeqRef.current) return;
-    setGroups(res.groups);
-    setTableData(res.table);
-  }, [user, activeGroupId, globalAdjust]);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && hiddenDirtyRef.current) {
+        hiddenDirtyRef.current = false;
+        setMarketTick((t) => t + 1);
+        triggerSilentTableRefresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [user, triggerSilentTableRefresh]);
 
   const reloadCurrentTable = useCallback(async () => {
     if (!user) return;
     const seq = ++tableReqSeqRef.current;
-    const [res, fList] = await Promise.all([
-      api.getWorkspaceTable(activeGroupId, globalAdjust),
-      api.listFormulas(),
-    ]);
-    if (seq !== tableReqSeqRef.current) return;
-    setGroups(res.groups);
-    setTableData(res.table);
-    setFormulas(fList);
-  }, [user, activeGroupId, globalAdjust]);
+    foregroundInFlightRef.current += 1;
+    try {
+      const [res, fList] = await Promise.all([
+        api.getWorkspaceTable(activeGroupIdRef.current, globalAdjustRef.current),
+        api.listFormulas(),
+      ]);
+      setFormulas(fList);
+      if (seq !== tableReqSeqRef.current) return;
+      setGroups(res.groups);
+      setTableData(res.table);
+    } finally {
+      finishForegroundLoad();
+    }
+  }, [user, finishForegroundLoad]);
 
   // Global Ctrl+K / Cmd+K hotkey to open instant stock search
   useEffect(() => {
@@ -169,11 +251,15 @@ export function App() {
     return () => window.removeEventListener("keydown", handler);
   }, [user]);
 
-  //Live SSE Signal Stream (ref-guarded against stale closures)
+  //Live SSE Signal Stream (ref-guarded against stale closures, with single-flight & background-tab coalescing)
   useSseEvents(Boolean(user), {
     onMarketUpdated: () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        hiddenDirtyRef.current = true;
+        return;
+      }
       setMarketTick((t) => t + 1);
-      reloadTableOnly().catch(() => {});
+      triggerSilentTableRefresh();
     },
     onAlertTriggered: (payload) => {
       const count = payload.items?.length || 1;
@@ -247,21 +333,28 @@ export function App() {
         onChangeNav={setActiveNav}
         globalAdjust={globalAdjust}
         onToggleAdjust={async (adj) => {
-          const prevAdj = globalAdjust;
+          const prevAdj = globalAdjustRef.current;
+          globalAdjustRef.current = adj;
           setGlobalAdjust(adj);
           const seq = ++tableReqSeqRef.current;
+          foregroundInFlightRef.current += 1;
           try {
             const [updatedUser, res] = await Promise.all([
               api.updatePreferences({ default_adjust: adj }),
-              api.getWorkspaceTable(activeGroupId, adj),
+              api.getWorkspaceTable(activeGroupIdRef.current, adj),
             ]);
-            if (seq !== tableReqSeqRef.current) return;
             setUser(updatedUser);
+            if (seq !== tableReqSeqRef.current) return;
             setGroups(res.groups);
             setTableData(res.table);
           } catch (err) {
-            setGlobalAdjust(prevAdj);
+            if (seq === tableReqSeqRef.current) {
+              globalAdjustRef.current = prevAdj;
+              setGlobalAdjust(prevAdj);
+            }
             showToast(err instanceof ApiClientError ? err.message : "切换复权口径失败", true);
+          } finally {
+            finishForegroundLoad();
           }
         }}
         syncStatus={tableData.sync_status}
@@ -322,17 +415,24 @@ export function App() {
             groups={groups}
             activeGroupId={activeGroupId}
             onSelectGroup={async (gid) => {
-              const prevGid = activeGroupId;
+              const prevGid = activeGroupIdRef.current;
+              activeGroupIdRef.current = gid;
               setActiveGroupId(gid);
               const seq = ++tableReqSeqRef.current;
+              foregroundInFlightRef.current += 1;
               try {
-                const res = await api.getWorkspaceTable(gid, globalAdjust);
+                const res = await api.getWorkspaceTable(gid, globalAdjustRef.current);
                 if (seq !== tableReqSeqRef.current) return;
                 setGroups(res.groups);
                 setTableData(res.table);
               } catch (err) {
-                setActiveGroupId(prevGid);
+                if (seq === tableReqSeqRef.current) {
+                  activeGroupIdRef.current = prevGid;
+                  setActiveGroupId(prevGid);
+                }
                 showToast(err instanceof ApiClientError ? err.message : "切换分组失败", true);
+              } finally {
+                finishForegroundLoad();
               }
             }}
             tableData={tableData}

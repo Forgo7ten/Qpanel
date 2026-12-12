@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections import deque
+from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
@@ -15,7 +16,9 @@ class CacheBackend(Protocol):
     """Structural Protocol seam allowing transparent swap between Redis and in-memory cache."""
 
     async def get_json(self, key: str) -> Any | None: ...
+    async def get_json_many(self, keys: Sequence[str]) -> dict[str, Any]: ...
     async def set_json(self, key: str, value: Any, ttl_sec: int = 3600) -> None: ...
+    async def set_json_many(self, items: Mapping[str, Any], ttl_sec: int = 3600) -> None: ...
     async def delete_prefix(self, prefix: str) -> None: ...
     async def check_rate_limit(self, key: str, max_hits: int, window_sec: int) -> bool: ...
     async def acquire_cooldown(self, key: str, cooldown_sec: int) -> bool: ...
@@ -39,11 +42,37 @@ class MemoryCacheBackend:
             return None
         return json.loads(raw)
 
+    async def get_json_many(self, keys: Sequence[str]) -> dict[str, Any]:
+        if not keys:
+            return {}
+        now = time.monotonic()
+        out: dict[str, Any] = {}
+        for key in dict.fromkeys(keys):
+            entry = self._store.get(key)
+            if entry is None:
+                continue
+            expires_at, raw = entry
+            if now >= expires_at:
+                self._store.pop(key, None)
+                continue
+            out[key] = json.loads(raw)
+        return out
+
     async def set_json(self, key: str, value: Any, ttl_sec: int = 3600) -> None:
         now = time.monotonic()
         if len(self._store) > 4096:
             self._store = {k: v for k, v in self._store.items() if v[0] > now}
         self._store[key] = (now + ttl_sec, json.dumps(value, ensure_ascii=False))
+
+    async def set_json_many(self, items: Mapping[str, Any], ttl_sec: int = 3600) -> None:
+        if not items:
+            return
+        now = time.monotonic()
+        if len(self._store) + len(items) > 4096:
+            self._store = {k: v for k, v in self._store.items() if v[0] > now}
+        exp = now + ttl_sec
+        for key, value in items.items():
+            self._store[key] = (exp, json.dumps(value, ensure_ascii=False))
 
     async def delete_prefix(self, prefix: str) -> None:
         for k in [k for k in self._store if k.startswith(prefix)]:
@@ -89,11 +118,37 @@ class RedisCacheBackend:
             logger.warning("Redis get_json degraded (%s), returning cache miss", exc)
             return None
 
+    async def get_json_many(self, keys: Sequence[str]) -> dict[str, Any]:
+        if not keys:
+            return {}
+        unique_keys = list(dict.fromkeys(keys))
+        try:
+            raw_list = await self._redis.mget([f"qp:cache:{k}" for k in unique_keys])
+            return {
+                k: json.loads(raw)
+                for k, raw in zip(unique_keys, raw_list, strict=False)
+                if raw is not None
+            }
+        except Exception as exc:
+            logger.warning("Redis get_json_many degraded (%s), returning cache miss", exc)
+            return {}
+
     async def set_json(self, key: str, value: Any, ttl_sec: int = 3600) -> None:
         try:
             await self._redis.set(f"qp:cache:{key}", json.dumps(value, ensure_ascii=False), ex=ttl_sec)
         except Exception as exc:
             logger.warning("Redis set_json degraded (%s)", exc)
+
+    async def set_json_many(self, items: Mapping[str, Any], ttl_sec: int = 3600) -> None:
+        if not items:
+            return
+        try:
+            pipe = self._redis.pipeline()
+            for key, value in items.items():
+                pipe.set(f"qp:cache:{key}", json.dumps(value, ensure_ascii=False), ex=ttl_sec)
+            await pipe.execute()
+        except Exception as exc:
+            logger.warning("Redis set_json_many degraded (%s)", exc)
 
     async def delete_prefix(self, prefix: str) -> None:
         try:

@@ -1015,6 +1015,22 @@ class WatchlistService:
                     next_idx += 1
             await session.commit()
 
+    async def get_all_monitored_security_uids(self) -> set[str]:
+        """Return deduplicated active security_uids watched by active users across the instance."""
+        async with self._session_factory() as session:
+            rows = (
+                await session.scalars(
+                    select(func.distinct(Security.security_uid))
+                    .join(WatchItem, WatchItem.security_id == Security.id)
+                    .join(User, User.id == WatchItem.user_id)
+                    .where(
+                        Security.is_active.is_(True),
+                        User.is_active.is_(True),
+                    )
+                )
+            ).all()
+            return set(rows)
+
     async def get_table_data(
         self,
         user_id: int,

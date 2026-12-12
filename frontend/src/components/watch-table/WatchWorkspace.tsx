@@ -242,7 +242,7 @@ export function WatchWorkspace({
   activeGroupId: number | null;
   onSelectGroup: (gid: number | null) => void;
   tableData: WatchTableData;
-  onReload: () => void;
+  onReload: () => void | Promise<void>;
   onOpenSearch: () => void;
   onOpenAddColumn: () => void;
   onSelectStockRow: (row: WatchTableRow) => void;
@@ -256,54 +256,86 @@ export function WatchWorkspace({
   const [newGroupName, setNewGroupName] = useState("");
   const [renamingGroupId, setRenamingGroupId] = useState<number | null>(null);
   const [renameText, setRenameText] = useState("");
+  const [draggingGroup, setDraggingGroup] = useState(false);
+  const [draggingRow, setDraggingRow] = useState(false);
   const renameSubmittingRef = useRef(false);
+  const frozenGroupsRef = useRef<WatchGroup[]>(groups);
+  const frozenTableDataRef = useRef<WatchTableData>(tableData);
+
+  const isDraggingAny = draggingGroup || draggingRow;
+  if (!isDraggingAny) {
+    frozenGroupsRef.current = groups;
+    frozenTableDataRef.current = tableData;
+  }
+  const effectiveGroups = isDraggingAny ? frozenGroupsRef.current : groups;
+  const effectiveTableData = isDraggingAny ? frozenTableDataRef.current : tableData;
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
-  const activeGroupObj = groups.find((g) => g.id === activeGroupId) || groups[0];
+  const activeGroupObj =
+    effectiveGroups.find((g) => g.id === activeGroupId) || effectiveGroups[0];
   const customGroups = useMemo(
-    () => groups.filter((g): g is WatchGroup & { id: number } => g.id !== null),
-    [groups]
+    () => effectiveGroups.filter((g): g is WatchGroup & { id: number } => g.id !== null),
+    [effectiveGroups]
   );
 
   const handleDragEndGroups = async (ev: DragEndEvent) => {
     const { active, over } = ev;
-    if (!over || active.id === over.id) return;
+    if (!over || active.id === over.id) {
+      setDraggingGroup(false);
+      return;
+    }
     const oldIds = customGroups.map((g) => `grp_${g.id}`);
     const oldIdx = oldIds.indexOf(String(active.id));
     const newIdx = oldIds.indexOf(String(over.id));
-    if (oldIdx === -1 || newIdx === -1) return;
-    const nextGroupIds = arrayMove(
-      customGroups.map((g) => g.id),
-      oldIdx,
-      newIdx
-    );
+    if (oldIdx === -1 || newIdx === -1) {
+      setDraggingGroup(false);
+      return;
+    }
+    const reorderedCustom = arrayMove(customGroups, oldIdx, newIdx);
+    const allTab = effectiveGroups.find((g) => g.id === null);
+    frozenGroupsRef.current = allTab ? [allTab, ...reorderedCustom] : reorderedCustom;
+    const nextGroupIds = reorderedCustom.map((g) => g.id);
     try {
       await api.reorderGroups(nextGroupIds);
-      onReload();
+      await Promise.resolve(onReload());
     } catch (err) {
       onNotify?.(err instanceof ApiClientError ? err.message : "分组排序保存失败", true);
+    } finally {
+      setDraggingGroup(false);
     }
   };
 
   const handleDragEndTable = async (ev: DragEndEvent) => {
     const { active, over } = ev;
-    if (!over || active.id === over.id) return;
+    if (!over || active.id === over.id) {
+      setDraggingRow(false);
+      return;
+    }
     const aStr = String(active.id);
     const oStr = String(over.id);
 
     if (aStr.startsWith("row_") && oStr.startsWith("row_")) {
-      const oldUids = tableData.rows.map((r) => r.security_uid);
+      const oldUids = effectiveTableData.rows.map((r) => r.security_uid);
       const oldIdx = oldUids.indexOf(aStr.slice(4));
       const newIdx = oldUids.indexOf(oStr.slice(4));
-      if (oldIdx === -1 || newIdx === -1) return;
-      const nextUids = arrayMove(oldUids, oldIdx, newIdx);
+      if (oldIdx === -1 || newIdx === -1) {
+        setDraggingRow(false);
+        return;
+      }
+      const nextRows = arrayMove(effectiveTableData.rows, oldIdx, newIdx);
+      frozenTableDataRef.current = { ...effectiveTableData, rows: nextRows };
+      const nextUids = nextRows.map((r) => r.security_uid);
       try {
         await api.reorderWatchItems(nextUids, activeGroupId);
-        onReload();
+        await Promise.resolve(onReload());
       } catch (err) {
         onNotify?.(err instanceof ApiClientError ? err.message : "股票行顺序保存失败", true);
+      } finally {
+        setDraggingRow(false);
       }
+      return;
     }
+    setDraggingRow(false);
   };
 
   const handleCreateGroup = async (e: React.FormEvent) => {
@@ -419,7 +451,7 @@ export function WatchWorkspace({
       }),
     ];
 
-    const dynCols = tableData.columns.map((spec) => {
+    const dynCols = effectiveTableData.columns.map((spec) => {
       const isDividendCol = spec.indicator_key.toUpperCase() === "TTM_YIELD";
       return columnHelper.accessor(
         (r) => {
@@ -550,10 +582,10 @@ export function WatchWorkspace({
     });
 
     return [...baseCols, ...dynCols, actionCol];
-  }, [tableData.columns, activeGroupId, showSubDetails, onReload, onNotify]);
+  }, [effectiveTableData.columns, activeGroupId, showSubDetails, onReload, onNotify]);
 
   const table = useReactTable({
-    data: tableData.rows,
+    data: effectiveTableData.rows,
     columns,
     state: { sorting },
     onSortingChange: setSorting,
@@ -572,13 +604,13 @@ export function WatchWorkspace({
     if (!activeCol || !activeCol.getCanSort()) {
       setSorting([]);
     }
-  }, [sorting, table, tableData.columns]);
+  }, [sorting, table, effectiveTableData.columns]);
 
   const stats = useMemo(() => {
     let up = 0;
     let down = 0;
     let flat = 0;
-    for (const r of tableData.rows) {
+    for (const r of effectiveTableData.rows) {
       if (r.is_suspended || r.change_pct === null) {
         flat += 1;
       } else if (r.change_pct > 0) {
@@ -590,11 +622,11 @@ export function WatchWorkspace({
       }
     }
     return { up, down, flat };
-  }, [tableData.rows]);
+  }, [effectiveTableData.rows]);
 
   const rowDragIds = sortedTableRows.map((r) => `row_${r.original.security_uid}`);
   const isSortedView = sorting.length > 0;
-  const allGroup = groups.find((g) => g.id === null);
+  const allGroup = effectiveGroups.find((g) => g.id === null);
 
   return (
     <div className="flex w-full flex-col">
@@ -619,6 +651,8 @@ export function WatchWorkspace({
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
+            onDragStart={() => setDraggingGroup(true)}
+            onDragCancel={() => setDraggingGroup(false)}
             onDragEnd={handleDragEndGroups}
           >
             <SortableContext
@@ -716,7 +750,7 @@ export function WatchWorkspace({
             </button>
           )}
 
-          {tableData.rows.length > 0 && (
+          {effectiveTableData.rows.length > 0 && (
             <div className="ml-2 hidden items-center gap-2 rounded-md border border-[var(--qp-border)] bg-[var(--qp-bg)] px-2.5 py-1 font-mono text-[11px] lg:flex">
               <span className="qp-up-text">涨 {stats.up}</span>
               <span className="text-[var(--qp-muted)]">平 {stats.flat}</span>
@@ -757,13 +791,13 @@ export function WatchWorkspace({
               type="button"
               onClick={handleToggleCustomColumns}
               className={`flex h-7 items-center gap-1 rounded-md border px-2.5 transition ${
-                tableData.use_custom_columns
+                effectiveTableData.use_custom_columns
                   ? "border-amber-500/40 bg-amber-500/10 text-amber-500 dark:text-amber-400"
                   : "border-[var(--qp-border)] text-[var(--qp-muted)] hover:text-[var(--qp-text)]"
               }`}
             >
               <Columns3 className="h-3.5 w-3.5" />
-              <span>{tableData.use_custom_columns ? "本组独立列" : "继承全局列"}</span>
+              <span>{effectiveTableData.use_custom_columns ? "本组独立列" : "继承全局列"}</span>
             </button>
           )}
 
@@ -782,7 +816,7 @@ export function WatchWorkspace({
             className="flex h-7 items-center gap-1 rounded-md border border-blue-500/40 bg-blue-600/15 px-2.5 font-medium text-blue-600 hover:bg-blue-600/25 dark:text-blue-400"
           >
             <Columns3 className="h-3.5 w-3.5" />
-            <span>列管理 ({tableData.columns.length})</span>
+            <span>列管理 ({effectiveTableData.columns.length})</span>
           </button>
 
           <button
@@ -801,6 +835,8 @@ export function WatchWorkspace({
         <DndContext
           sensors={sensors}
           collisionDetection={closestCenter}
+          onDragStart={() => setDraggingRow(true)}
+          onDragCancel={() => setDraggingRow(false)}
           onDragEnd={handleDragEndTable}
         >
           <table className="w-full border-collapse text-sm">

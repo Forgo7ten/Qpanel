@@ -40,7 +40,7 @@ class PreferencesPayload(BaseModel):
 class AdminSettingsPayload(BaseModel):
     registration_mode: str | None = None
     quotas: dict[str, int] | None = None
-    intraday_sync_interval_sec: int | None = None
+    intraday_sync_interval_sec: int | None = Field(default=None, ge=3, le=3600)
 
 
 class InviteCreatePayload(BaseModel):

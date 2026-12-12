@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
@@ -26,6 +29,8 @@ from qpanel.ports.market_data import (
     TdxCanonicalQuote,
     TdxCanonicalSecurity,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _pick_attr(obj: Any, *names: str, default: Any = None) -> Any:
@@ -69,6 +74,7 @@ class TdxEltdxFeed:
         timeout_sec: float = 15.0,
         bar_page_size: int = 800,
         hosts_csv: str = "",
+        bad_code_ttl_sec: float = 3600.0,
     ) -> None:
         self._client_factory = client_factory
         self._client: Any | None = None
@@ -78,6 +84,9 @@ class TdxEltdxFeed:
         self._timeout_sec = timeout_sec
         self._bar_page_size = min(800, max(50, bar_page_size))
         self._hosts_csv = hosts_csv.strip()
+        self._bad_code_ttl_sec = max(1.0, float(bad_code_ttl_sec))
+        self._bad_quote_codes: dict[str, float] = {}
+        self._consecutive_transport_failures = 0
         self._closed = False
 
     async def _ensure_client(self) -> Any:
@@ -135,21 +144,59 @@ class TdxEltdxFeed:
             connect()
         return client
 
+    @staticmethod
+    def _is_protocol_or_data_error(exc: BaseException) -> bool:
+        if isinstance(exc, (InvalidProviderDataError, ValueError)):
+            return True
+        return type(exc).__name__ in (
+            "ProtocolError",
+            "ResourceFormatError",
+            "TdxStatsDateError",
+            "UnsupportedCommandError",
+        )
+
+    @staticmethod
+    def _is_client_pool_dead(client: Any) -> bool:
+        transport = getattr(client, "transport", None)
+        diag = (
+            getattr(transport, "diagnostics", None)
+            if transport is not None
+            else getattr(client, "diagnostics", None)
+        )
+        if diag is None:
+            return False
+        state_obj = getattr(diag, "state", None)
+        raw_state = str(getattr(state_obj, "name", state_obj) or "").upper()
+        clean_state = raw_state.split(".")[-1]
+        return clean_state == "STOPPED" or clean_state.startswith("FAILED")
+
     async def _run_blocking(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         client = await self._ensure_client()
         loop = asyncio.get_running_loop()
         try:
-            return await asyncio.wait_for(
+            result = await asyncio.wait_for(
                 loop.run_in_executor(self._executor, lambda: fn(*args, **kwargs)),
                 timeout=self._timeout_sec,
             )
-        except TimeoutError as exc:
-            await self._reset_broken_client(client)
-            raise ProviderUnavailableError("TDX request timed out") from exc
+            self._consecutive_transport_failures = 0
+            return result
         except (InvalidProviderDataError, ProviderUnavailableError):
             raise
+        except TimeoutError as exc:
+            self._consecutive_transport_failures += 1
+            if self._is_client_pool_dead(client) or self._consecutive_transport_failures >= 3:
+                self._consecutive_transport_failures = 0
+                await self._reset_broken_client(client)
+            raise ProviderUnavailableError("TDX request timed out") from exc
         except Exception as exc:
-            await self._reset_broken_client(client)
+            if self._is_protocol_or_data_error(exc):
+                raise InvalidProviderDataError(
+                    f"TDX protocol/symbol data error ({type(exc).__name__}): {exc}"
+                ) from exc
+            self._consecutive_transport_failures += 1
+            if self._is_client_pool_dead(client) or self._consecutive_transport_failures >= 3:
+                self._consecutive_transport_failures = 0
+                await self._reset_broken_client(client)
             raise ProviderUnavailableError(f"TDX transport error: {type(exc).__name__}") from exc
 
     async def fetch_raw_catalog(self) -> Sequence[TdxCanonicalSecurity]:
@@ -188,19 +235,93 @@ class TdxEltdxFeed:
 
         return await self._run_blocking(_load)
 
+    def _mark_bad_quote_code(self, code: str, exc: BaseException) -> None:
+        now_mono = time.monotonic()
+        already_cached = self._bad_quote_codes.get(code, 0.0) > now_mono
+        self._bad_quote_codes[code] = now_mono + self._bad_code_ttl_sec
+        if not already_cached:
+            logger.warning(
+                "Isolated invalid TDX quote code %s for %ds: %s",
+                code,
+                int(self._bad_code_ttl_sec),
+                exc,
+            )
+
+    @staticmethod
+    def _extract_bad_codes_from_error(chunk: Sequence[str], err_msg: str) -> set[str]:
+        msg_low = err_msg.lower()
+        chunk_set = set(chunk)
+        matched = {m for m in re.findall(r"(?:sh|sz|bj)\d{6}", msg_low) if m in chunk_set}
+        if matched:
+            return matched
+        for d6 in re.findall(r"\b\d{6}\b", msg_low):
+            cands = [c for c in chunk if c[2:] == d6]
+            if len(cands) == 1:
+                matched.add(cands[0])
+        return matched
+
+    async def _fetch_quote_shard_isolated(self, client: Any, chunk: list[str]) -> list[Any]:
+        if not chunk:
+            return []
+        try:
+            part = await self._run_blocking(client.quotes.get_snapshots, chunk)
+            return list(part) if isinstance(part, Sequence) else []
+        except InvalidProviderDataError as exc:
+            if len(chunk) == 1:
+                self._mark_bad_quote_code(chunk[0], exc)
+                return []
+            extracted = self._extract_bad_codes_from_error(chunk, str(exc))
+            if extracted and len(extracted) < len(chunk):
+                for bad in extracted:
+                    self._mark_bad_quote_code(bad, exc)
+                remaining = [c for c in chunk if c not in extracted]
+                return await self._fetch_quote_shard_isolated(client, remaining)
+            mid = len(chunk) // 2
+            left, right = await asyncio.gather(
+                self._fetch_quote_shard_isolated(client, chunk[:mid]),
+                self._fetch_quote_shard_isolated(client, chunk[mid:]),
+            )
+            return left + right
+
     async def fetch_raw_quotes(
         self, tdx_full_codes: Sequence[str]
     ) -> Sequence[TdxCanonicalQuote]:
         if not tdx_full_codes:
             return ()
+        now_mono = time.monotonic()
+        if self._bad_quote_codes:
+            for code_key, exp in list(self._bad_quote_codes.items()):
+                if now_mono >= exp:
+                    self._bad_quote_codes.pop(code_key, None)
+
+        dedup_codes = [c.strip().lower() for c in dict.fromkeys(tdx_full_codes) if c and c.strip()]
+        active_codes = [c for c in dedup_codes if self._bad_quote_codes.get(c, 0.0) <= now_mono]
+        if not active_codes:
+            return ()
+
         client = await self._ensure_client()
-        dedup_codes = list(dict.fromkeys(tdx_full_codes))
+        chunks = [active_codes[idx : idx + 80] for idx in range(0, len(active_codes), 80)]
+        shard_results = await asyncio.gather(
+            *(self._fetch_quote_shard_isolated(client, chunk) for chunk in chunks),
+            return_exceptions=True,
+        )
+
         rows: list[Any] = []
-        for idx in range(0, len(dedup_codes), 80):
-            chunk = dedup_codes[idx : idx + 80]
-            part = await self._run_blocking(client.quotes.get_snapshots, chunk)
-            if isinstance(part, Sequence):
-                rows.extend(part)
+        first_err: BaseException | None = None
+        succeeded_shards = 0
+        for res in shard_results:
+            if isinstance(res, BaseException):
+                if isinstance(res, asyncio.CancelledError):
+                    raise res
+                if first_err is None:
+                    first_err = res
+                logger.warning("TDX quote shard fetch degraded: %s", res)
+            else:
+                succeeded_shards += 1
+                rows.extend(res)
+
+        if first_err is not None and succeeded_shards == 0:
+            raise first_err
         if not rows:
             return ()
 

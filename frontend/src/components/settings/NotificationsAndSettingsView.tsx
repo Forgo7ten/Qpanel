@@ -158,7 +158,8 @@ export function SettingsView({ user }: { user: AuthUser }) {
 
   // Admin state
   const [regMode, setRegMode] = useState<"OPEN" | "INVITE_ONLY" | "CLOSED">("OPEN");
-  const [syncInterval, setSyncInterval] = useState<number>(180);
+  const [syncInterval, setSyncInterval] = useState<number>(3);
+  const [syncIntervalDraft, setSyncIntervalDraft] = useState<string>("3");
   const [quotas, setQuotas] = useState<Record<string, number>>({
     max_watch_items: 300,
     max_groups: 20,
@@ -186,6 +187,7 @@ export function SettingsView({ user }: { user: AuthUser }) {
         .then((s) => {
           setRegMode(s.registration_mode);
           setSyncInterval(s.intraday_sync_interval_sec);
+          setSyncIntervalDraft(String(s.intraday_sync_interval_sec));
           if (s.quotas) setQuotas((prev) => ({ ...prev, ...s.quotas }));
           if (s.invitations) setInvitations(s.invitations);
         })
@@ -338,10 +340,16 @@ export function SettingsView({ user }: { user: AuthUser }) {
     e.preventDefault();
     setErr("");
     setMsg("");
+    const parsedInterval = Number.parseInt(syncIntervalDraft.trim(), 10);
+    const clampedInterval = Number.isFinite(parsedInterval)
+      ? Math.min(3600, Math.max(3, parsedInterval))
+      : syncInterval || 3;
+    setSyncInterval(clampedInterval);
+    setSyncIntervalDraft(String(clampedInterval));
     try {
       await api.updateAdminSettings({
         quotas,
-        intraday_sync_interval_sec: syncInterval,
+        intraday_sync_interval_sec: clampedInterval,
       });
       setMsg("系统配额与盘中同步间隔已保存生效");
       reload();
@@ -804,10 +812,18 @@ export function SettingsView({ user }: { user: AuthUser }) {
                 <label className="mb-1 block text-[var(--qp-muted)]">盘中轮询 (秒)</label>
                 <input
                   type="number"
-                  min={30}
+                  min={3}
                   max={3600}
-                  value={syncInterval}
-                  onChange={(e) => setSyncInterval(Math.max(30, Number(e.target.value) || 180))}
+                  value={syncIntervalDraft}
+                  onChange={(e) => setSyncIntervalDraft(e.target.value.replace(/[^\d]/g, ""))}
+                  onBlur={() => {
+                    const parsed = Number.parseInt(syncIntervalDraft.trim(), 10);
+                    const clamped = Number.isFinite(parsed)
+                      ? Math.min(3600, Math.max(3, parsed))
+                      : syncInterval || 3;
+                    setSyncInterval(clamped);
+                    setSyncIntervalDraft(String(clamped));
+                  }}
                   className="w-full rounded border border-[var(--qp-border)] bg-[var(--qp-surface)] px-2 py-1.5 font-mono"
                 />
               </div>

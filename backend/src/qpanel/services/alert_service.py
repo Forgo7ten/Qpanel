@@ -7,7 +7,7 @@ import logging
 import math
 import re
 from collections import defaultdict
-from datetime import UTC, timedelta
+from datetime import UTC, date, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
@@ -25,6 +25,7 @@ from qpanel.db.models import (
     AlertState,
     NotificationLog,
     Security,
+    User,
     WatchGroup,
     WatchItem,
     WebhookChannel,
@@ -312,6 +313,14 @@ class AlertService:
         self._events = events
         self._allow_private_webhook = allow_private_webhook
         self._allowed_private_cidrs_csv = allowed_private_cidrs_csv
+        self._min1_session_dates: dict[tuple[int, int], date] = {}
+
+    def _clear_min1_rule_sessions(self, rule_ids: set[int] | list[int]) -> None:
+        if not rule_ids or not self._min1_session_dates:
+            return
+        rset = set(rule_ids)
+        for key in [k for k in self._min1_session_dates if k[0] in rset]:
+            self._min1_session_dates.pop(key, None)
 
     # --- Webhook Channel Management ---
     async def list_channels(self, user_id: int) -> list[dict[str, Any]]:
@@ -877,6 +886,7 @@ class AlertService:
                 row.is_enabled = is_enabled
                 if condition_changed or (reenabled and rearm == RearmMode.ONCE):
                     await session.execute(delete(AlertState).where(AlertState.rule_id == row.id))
+                    self._clear_min1_rule_sessions([row.id])
             else:
                 cnt = int(
                     (
@@ -943,8 +953,10 @@ class AlertService:
 
             rows = (await session.scalars(stmt)).all()
             if act == "delete":
+                deleted_ids = [r.id for r in rows]
                 for r in rows:
                     await session.delete(r)
+                self._clear_min1_rule_sessions(deleted_ids)
             else:
                 flag = act == "enable"
                 reenabled_once_ids: list[int] = []
@@ -956,31 +968,25 @@ class AlertService:
                     await session.execute(
                         delete(AlertState).where(AlertState.rule_id.in_(reenabled_once_ids))
                     )
+                    self._clear_min1_rule_sessions(reenabled_once_ids)
             await session.commit()
             return len(rows)
 
     async def get_all_monitored_security_uids(self) -> set[str]:
-        """Union of all watched items and SINGLE-scope enabled alert rules across all users."""
+        """Deduplicated active security_uids currently in active users' `watch_items` tracking lists."""
         async with self._session_factory() as session:
-            watched_uids = set(
-                (
-                    await session.scalars(
-                        select(Security.security_uid)
-                        .join(WatchItem, WatchItem.security_id == Security.id)
-                        .where(Security.is_active.is_(True))
+            rows = (
+                await session.scalars(
+                    select(func.distinct(Security.security_uid))
+                    .join(WatchItem, WatchItem.security_id == Security.id)
+                    .join(User, User.id == WatchItem.user_id)
+                    .where(
+                        Security.is_active.is_(True),
+                        User.is_active.is_(True),
                     )
-                ).all()
-            )
-            single_rule_uids = set(
-                (
-                    await session.scalars(
-                        select(Security.security_uid)
-                        .join(AlertRule, AlertRule.security_id == Security.id)
-                        .where(AlertRule.is_enabled.is_(True), Security.is_active.is_(True))
-                    )
-                ).all()
-            )
-            return watched_uids | single_rule_uids
+                )
+            ).all()
+            return set(rows)
 
     # --- Dual-Stage Evaluation & Smart Batch Digest Delivery ---
     async def evaluate_stage(self, stage: TriggerStage) -> int:
@@ -990,12 +996,22 @@ class AlertService:
 
         today_sh = self._clock.market_today(Market.SH)
         now_utc = self._clock.now_utc()
+        now_sh_dt = self._clock.market_now(Market.SH)
+        now_sh_hhmm = now_sh_dt.strftime("%H:%M")
+
+        if self._min1_session_dates:
+            for k, dt_val in list(self._min1_session_dates.items()):
+                if dt_val != today_sh:
+                    self._min1_session_dates.pop(k, None)
 
         async with self._session_factory() as session:
             rules = (
                 await session.scalars(
-                    select(AlertRule).where(
+                    select(AlertRule)
+                    .join(User, User.id == AlertRule.user_id)
+                    .where(
                         AlertRule.is_enabled.is_(True),
+                        User.is_active.is_(True),
                         AlertRule.trigger_stage.in_([stage.value, TriggerStage.BOTH.value]),
                     )
                 )
@@ -1003,38 +1019,61 @@ class AlertService:
             if not rules:
                 return 0
 
+            active_user_ids = list({r.user_id for r in rules})
+            active_rule_ids = [r.id for r in rules]
+
             all_watch = (
                 await session.execute(
-                    select(WatchItem, Security).join(Security, Security.id == WatchItem.security_id)
+                    select(WatchItem, Security)
+                    .join(Security, Security.id == WatchItem.security_id)
+                    .join(User, User.id == WatchItem.user_id)
+                    .where(
+                        WatchItem.user_id.in_(active_user_ids),
+                        User.is_active.is_(True),
+                        Security.is_active.is_(True),
+                    )
                 )
             ).all()
             watch_by_user: dict[int, list[tuple[WatchItem, Security]]] = defaultdict(list)
+            sec_by_id: dict[int, Security] = {}
             for wi, sec in all_watch:
                 watch_by_user[wi.user_id].append((wi, sec))
+                sec_by_id[sec.id] = sec
 
-            sec_by_id = {
-                s.id: s for s in (await session.scalars(select(Security))).all()
-            }
+            if not sec_by_id:
+                return 0
+
             existing_states = {
                 (st.rule_id, st.security_id): st
-                for st in (await session.scalars(select(AlertState))).all()
+                for st in (
+                    await session.scalars(
+                        select(AlertState).where(AlertState.rule_id.in_(active_rule_ids))
+                    )
+                ).all()
             }
             channels_by_user: dict[int, list[WebhookChannel]] = defaultdict(list)
             for ch in (
                 await session.scalars(
-                    select(WebhookChannel).where(WebhookChannel.is_enabled.is_(True))
+                    select(WebhookChannel).where(
+                        WebhookChannel.user_id.in_(active_user_ids),
+                        WebhookChannel.is_enabled.is_(True),
+                    )
                 )
             ).all():
                 channels_by_user[ch.user_id].append(ch)
 
-        # Batch preload required K-lines & dividends across all active rule targets
+        # Batch preload required K-lines & dividends across all active rule targets,
+        # strictly separating 1m fenshi targets (`min1_target_uids`) from DB K-line targets (`db_target_uids`).
+        is_intraday = stage == TriggerStage.INTRADAY
         rule_plans: list[tuple[AlertRule, Any, Timeframe, AdjustMode, list[Security]]] = []
-        target_uids: set[str] = set()
-        needed_specs: set[tuple[Timeframe, AdjustMode]] = {
+        db_target_uids: set[str] = set()
+        min1_target_uids: set[str] = set()
+        db_needed_specs: set[tuple[Timeframe, AdjustMode]] = {
             (Timeframe.DAY, AdjustMode.NONE),
             (Timeframe.DAY, AdjustMode.QFQ),
         }
-        max_limit = 130
+        db_max_limit = 130
+        min1_max_limit = 240
 
         for rule in rules:
             targets = self._resolve_rule_targets(
@@ -1050,32 +1089,54 @@ class AlertService:
             if stage == TriggerStage.CLOSE and tf == Timeframe.MIN1:
                 continue
             adj = AdjustMode.NONE if tf == Timeframe.MIN1 else AdjustMode(rule.adjust_mode)
-            needed_specs.add((tf, adj))
-            base_min = 240 if tf == Timeframe.MIN1 else 130
-            max_limit = max(max_limit, base_min, compiled.required_lookback + 10)
-            for sec in targets:
-                target_uids.add(sec.security_uid)
+            if tf == Timeframe.MIN1:
+                min1_max_limit = max(min1_max_limit, 240, compiled.required_lookback + 10)
+                if is_intraday and now_sh_hhmm >= "09:30":
+                    for sec in targets:
+                        min1_target_uids.add(sec.security_uid)
+                        db_target_uids.add(sec.security_uid)
+            else:
+                db_needed_specs.add((tf, adj))
+                db_max_limit = max(db_max_limit, 130, compiled.required_lookback + 10)
+                for sec in targets:
+                    db_target_uids.add(sec.security_uid)
             rule_plans.append((rule, compiled, tf, adj, targets))
 
         if not rule_plans:
             return 0
 
-        is_intraday = stage == TriggerStage.INTRADAY
-        bars_cache = await self._sync.load_bars_batch_with_intraday(
-            list(target_uids),
-            needed_specs,
-            limit=max_limit,
-            include_intraday=is_intraday,
+        all_target_uids = list(db_target_uids | min1_target_uids)
+        quotes_by_uid = await self._sync.get_cached_quotes_batch(all_target_uids)
+        bars_cache = (
+            await self._sync.load_bars_batch_with_intraday(
+                list(db_target_uids),
+                db_needed_specs,
+                limit=db_max_limit,
+                include_intraday=is_intraday,
+            )
+            if db_target_uids
+            else {}
         )
-        divs_by_uid = await self._sync.get_dividends_batch(list(target_uids))
-        quotes_by_uid = await self._sync.get_cached_quotes_batch(list(target_uids))
+        if min1_target_uids and is_intraday and now_sh_hhmm >= "09:30":
+            eligible_min1_uids = [
+                u
+                for u in min1_target_uids
+                if (q := quotes_by_uid.get(u)) is not None
+                and not q.is_suspended
+                and q.trade_date == today_sh
+            ]
+            if eligible_min1_uids:
+                min1_map = await self._sync.load_today_minutes_batch(
+                    eligible_min1_uids, limit=min1_max_limit
+                )
+                for u, pts in min1_map.items():
+                    bars_cache[(u, Timeframe.MIN1, AdjustMode.NONE)] = pts[-min1_max_limit:]
+
+        divs_by_uid = await self._sync.get_dividends_batch(all_target_uids)
 
         hits_by_user: dict[int, list[dict[str, Any]]] = defaultdict(list)
         state_updates: list[tuple[int, int, bool, bool]] = []
         once_rules_to_disable: set[int] = set()
-
-        now_sh_dt = self._clock.market_now(Market.SH)
-        now_sh_hhmm = now_sh_dt.strftime("%H:%M")
         sh_tz = MARKET_TIMEZONES[Market.SH]
 
         for rule, compiled, tf, adj, targets in rule_plans:
@@ -1138,22 +1199,32 @@ class AlertService:
                     curr_satisfied = bool(abs(float(curr_val)) > FLOAT_EPSILON)
 
                 prev_state = existing_states.get((rule.id, sec.id))
+                is_min1_cross_day_first_scan = False
                 if stage == TriggerStage.INTRADAY:
                     prior_sat = prev_state.last_intraday_satisfied if prev_state is not None else None
                     last_notif_dt = prev_state.last_intraday_notified_date if prev_state is not None else None
                     # 1m fenshi resets to a brand-new intraday session each trading day; never let yesterday's state suppress today
-                    if (
-                        tf == Timeframe.MIN1
-                        and prev_state is not None
-                        and prev_state.updated_at is not None
-                    ):
-                        st_dt = (
-                            prev_state.updated_at.replace(tzinfo=UTC)
-                            if prev_state.updated_at.tzinfo is None
-                            else prev_state.updated_at
-                        ).astimezone(sh_tz).date()
-                        if st_dt != today_sh:
-                            prior_sat = None
+                    if tf == Timeframe.MIN1:
+                        session_key = (rule.id, sec.id)
+                        if last_notif_dt == today_sh:
+                            self._min1_session_dates[session_key] = today_sh
+                        elif self._min1_session_dates.get(session_key) != today_sh:
+                            st_upd = getattr(prev_state, "updated_at", None) if prev_state is not None else None
+                            st_dt = (
+                                (
+                                    st_upd.replace(tzinfo=UTC)
+                                    if st_upd.tzinfo is None
+                                    else st_upd
+                                )
+                                .astimezone(sh_tz)
+                                .date()
+                                if st_upd is not None
+                                else None
+                            )
+                            if prev_state is not None and st_dt != today_sh:
+                                prior_sat = None
+                                is_min1_cross_day_first_scan = True
+                            self._min1_session_dates[session_key] = today_sh
                 else:
                     prior_sat = prev_state.last_close_satisfied if prev_state is not None else None
                     last_notif_dt = prev_state.last_close_notified_date if prev_state is not None else None
@@ -1204,7 +1275,23 @@ class AlertService:
                 ):
                     once_rules_to_disable.add(rule.id)
 
-                state_updates.append((rule.id, sec.id, curr_satisfied, should_notify))
+                if stage == TriggerStage.INTRADAY:
+                    needs_state_write = (
+                        prev_state is None
+                        or prev_state.last_intraday_satisfied is None
+                        or prev_state.last_intraday_satisfied != curr_satisfied
+                        or should_notify
+                        or is_min1_cross_day_first_scan
+                    )
+                else:
+                    needs_state_write = (
+                        prev_state is None
+                        or prev_state.last_close_satisfied is None
+                        or prev_state.last_close_satisfied != curr_satisfied
+                        or should_notify
+                    )
+                if needs_state_write:
+                    state_updates.append((rule.id, sec.id, curr_satisfied, should_notify))
                 if should_notify:
                     direction = "down" if "DOWN" in rule.template_key or "DEAD" in rule.template_key or "LOWER" in rule.template_key else "up"
                     p_dec = infer_price_decimals(sec.asset_type, none_1d, quote)
@@ -1229,6 +1316,9 @@ class AlertService:
                             "direction": direction,
                         }
                     )
+
+        if not state_updates and not once_rules_to_disable and not hits_by_user:
+            return 0
 
         pending_log_ids: list[int] = []
         now_sh_str = self._clock.market_now(Market.SH).strftime("%Y-%m-%d %H:%M:%S")
@@ -1489,10 +1579,18 @@ class AlertService:
         user_watch: list[tuple[WatchItem, Security]],
         sec_by_id: dict[int, Security],
     ) -> list[Security]:
+        _ = sec_by_id
         excluded = set(rule.excluded_uids_json or [])
         if rule.scope_type == AlertScope.SINGLE.value:
-            sec = sec_by_id.get(rule.security_id or -1)
-            return [sec] if (sec and sec.is_active and sec.security_uid not in excluded) else []
+            if rule.security_id is None:
+                return []
+            return [
+                sec
+                for wi, sec in user_watch
+                if wi.security_id == rule.security_id
+                and sec.is_active
+                and sec.security_uid not in excluded
+            ]
         if rule.scope_type == AlertScope.GROUP.value:
             return [
                 sec

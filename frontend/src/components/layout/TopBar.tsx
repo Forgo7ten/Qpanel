@@ -127,7 +127,7 @@ export function TopBar({
           type="button"
           onClick={onManualRefresh}
           disabled={refreshing}
-          title={syncStatus?.degraded_message || "手动刷新最新行情快照（30秒冷却保护）"}
+          title={syncStatus?.degraded_message || "手动刷新最新行情快照（3秒冷却保护）"}
           className="flex h-7 items-center gap-1.5 rounded-md border border-[var(--qp-border)] bg-[var(--qp-surface-2)] px-2 text-xs text-[var(--qp-muted)] transition hover:text-[var(--qp-text)]"
         >
           <span

@@ -197,7 +197,7 @@ class TableColumn(Base):
     group_id: Mapped[int | None] = mapped_column(
         ForeignKey("watch_groups.id", ondelete="CASCADE"), nullable=True, index=True
     )
-    column_type: Mapped[str] = mapped_column(String(16), nullable=False, default="BUILTIN")  # QUOTE|BUILTIN|FORMULA
+    column_type: Mapped[str] = mapped_column(String(16), nullable=False, default="BUILTIN")  # BUILTIN|FORMULA
     indicator_key: Mapped[str] = mapped_column(String(32), nullable=False)
     display_name: Mapped[str] = mapped_column(String(64), nullable=False)
     timeframe: Mapped[str] = mapped_column(String(4), nullable=False, default="1d")
@@ -271,6 +271,9 @@ class AlertState(Base):
     last_intraday_notified_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     last_close_satisfied: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     last_close_notified_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=_utc_now
+    )
 
 
 # 12d. Notification Delivery Outbox & Logs
