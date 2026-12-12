@@ -74,8 +74,11 @@ class RearmMode(StrEnum):
 class WebhookPreset(StrEnum):
     FEISHU_CARD = "FEISHU_CARD"
     FEISHU_TEXT = "FEISHU_TEXT"
-    CUSTOM_JSON = "CUSTOM_JSON"
+    TELEGRAM = "TELEGRAM"
+    PUSHPLUS = "PUSHPLUS"
+    BARK = "BARK"
     MARKDOWN = "MARKDOWN"
+    CUSTOM_JSON = "CUSTOM_JSON"
 
 
 def infer_cn_market_from_code(code: str) -> Market:

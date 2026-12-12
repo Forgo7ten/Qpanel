@@ -75,7 +75,7 @@ qpanel/
 1. **四大异构插件契约（`Ports & Adapters`）**：
    - **行情数据源契约**（`ports/market_data.py`）：采用“原始行情源适配器（`RawMarketFeedPort`，主源 `TdxEltdxAdapter`、低频辅助 `AkshareAuxAdapter`）→ 通达信标准中间数据格式（`TdxCanonicalQuote` / `TdxCanonicalBar` / `TdxCanonicalCapitalChange` / `TdxCanonicalSecurity`，统一采用 `exchange + code`、价格单位元、成交量单位手、每 10 股税前现金分红与送配股量纲）→ 标准中间转换器（`CanonicalMarketTranslator` 实现 `MarketDataProvider`，统一执行 `Decimal` 精度量化、单只异常证券跳过保护与权息摘要哈希计算）→ 多市场路由器（`MarketDataRouter`）”两段式结构；扩展或替换上游行情 SDK 仅需实现 `RawMarketFeedPort`。
    - **公式算子与预判算法契约**（`ports/formula_operator.py`）：麦语言 `AST` 编译器（禁止 `eval / exec`，强制拓扑环检测、AST 节点数上限与 `1..1000` 周期参数校验）与向量化算子注册表（含 `MA`、`EMA`、`SMA`、`PMA` 下一周期预测均线、`CROSS_ETA` 线性回归斜率预计交汇周期等独立可替换插件）。
-   - **通知发送通道契约**（`ports/notifier.py`）：通用 Webhook 发送适配器，发送前解析目标域名并拦截回环地址、局域网/容器私网段及保留非公网 IP（`SSRF` 防护），禁用重定向并限制请求超时与响应读取大小，内置飞书彩色交互卡片模板与 `HMAC-SHA256` 签名。
+   - **通知发送通道契约**（`ports/notifier.py`）：由 `UniversalWebhookSender` 组合统一 `SSRF` 防护客户端（`SafeWebhookClient`，每次请求前解析目标域名并拦截回环地址、局域网/容器私网段及保留非公网 IP，禁用重定向、过滤危险请求头、限制 `5s` 超时与 `4096B` 响应读取，并对含凭据路径的请求执行异常与日志脱敏）与可插拔渠道注册表（`NotificationChannelPlugin` / `NotificationChannelRegistry`，内置飞书彩色交互卡片与纯文本 `HMAC-SHA256` 加签、`Telegram` Bot HTML、`PushPlus` Markdown、`Bark` `/push` JSON、通用 `Markdown` 与自定义 `JSON` 模板插件）。
    - **前端图表适配契约**（`frontend/src/components/chart-adapter/StockChartPort.ts`）：隔离业务抽屉与底层图表库，统一接收单日分时序列（含黄色均价线 `AVGP` 与昨收基准线）及预热后的多周期双复权 K 线、主副图指标序列。
 2. **依赖注入装配（`core/container.py`）**：所有核心业务 `Service` 与基础设施客户端（缓存 `CacheBackend`、绑定交易所时区的 `MarketClock`、异步事件总线 `EventBus`、凭据加解密 `SecretVault`）统一由 `AppContainer` 实例化并注入路由与调度器，禁止在业务函数内硬编码全局单例，支持基于 `typing.Protocol` 结构化子类型横向扩展多实现。
 3. **模块数据隔离与金融数值边界**：`api/` 路由层不直接编写 `SQLAlchemy` 查询；各业务 `Service` 仅维护自身管辖表，跨模块状态联动通过公开 `Service` 方法或 `EventBus` 完成。数据库价格采用 `Decimal / NUMERIC(18, 4)`，股票与 ETF 展示小数位根据最近未复权行情与资产基准动态推断为 `2~4` 位（普通 A 股 `2` 位、场内 ETF 如 `SH.513530` 自动 `3` 位）；NumPy 向量计算开启 `errstate` 将除零与窗口不足转为 `NaN`，比较运算带 `1e-8` 容差，API 出口统一将 `NaN / ±Inf` 转换为 `null`；交易日 `09:25` 前未定盘集合竞价数据与 `volume == 0` 停牌股快照不拼入动态 K 线。
@@ -96,6 +96,6 @@ qpanel/
 | 9 | `watch_groups` | PK `id`, UQ `(user_id, name)` | 用户自选分组标签、排序权重与 `use_custom_columns` 独立列视图开关 |
 | 10 | `watch_items` | PK `id`, UQ `(user_id, security_id)` | 用户自选证券总池、全局排序、所属分组 ID 列表 `group_ids_json` 与组内排序 `group_orders_json` |
 | 11 | `user_formulas`, `table_columns` | PK `id`, UQ `(user_id, name)`（公式） | 用户保存的麦语言公式定义，以及全局/分组动态列顺序与参数配置（初始默认内置列为 `股息率(TTM)`、`日线 MA5`、`日线 MA60`、`日线 MA120`、`日线 MACD`、`日线 BOLL20`） |
-| 12 | `webhook_channels`, `alert_rules`, `alert_states`, `notification_logs` | PK `id` / `(rule_id, security_id)` | `AES-GCM` 加密通用 Webhook 通道、三级作用域预警规则（含 `excluded_uids_json` 及支持 `["all"]` / 显式通道 ID 数组 / `[]` 仅站内记录的 `channel_ids_json`）、盘中/收盘双阶段防重状态与通知发送重试日志 |
+| 12 | `webhook_channels`, `alert_rules`, `alert_states`, `notification_logs` | PK `id` / `(rule_id, security_id)` | `AES-GCM` 加密多渠道通知配置（含渠道扩展参数 `params_json`，覆盖飞书、`Telegram`、`PushPlus`、`Bark` 与通用 Webhook）、三级作用域预警规则（含 `excluded_uids_json` 及支持 `["all"]` / 显式通道 ID 数组 / `[]` 仅站内记录的 `channel_ids_json`）、盘中/收盘双阶段防重状态与通知发送重试日志 |
 
 *注：逻辑上归属为上述 12 组核心存储实体（物理 `SQLAlchemy` ORM 拆分为 16 张规范表），统一由 `Alembic` 维护数据库迁移基线。*

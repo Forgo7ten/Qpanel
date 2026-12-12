@@ -209,7 +209,7 @@ class TableColumn(Base):
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
-# 12a. Universal Webhook Channels (AES-GCM Encrypted URL & Secret, Feishu Card/Sign Presets)
+# 12a. Multi-Channel Notification Endpoints (AES-GCM Encrypted Credentials & Channel Params)
 class WebhookChannel(Base):
     __tablename__ = "webhook_channels"
 
@@ -223,6 +223,7 @@ class WebhookChannel(Base):
     encrypted_secret: Mapped[str] = mapped_column(Text, nullable=False, default="")
     has_secret: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     headers_json: Mapped[dict[str, str]] = mapped_column(JSON, nullable=False, default=dict)
+    params_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     single_template: Mapped[str] = mapped_column(Text, nullable=False, default="")
     batch_template: Mapped[str] = mapped_column(Text, nullable=False, default="")
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)

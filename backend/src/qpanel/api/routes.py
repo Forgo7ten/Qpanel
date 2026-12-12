@@ -114,6 +114,7 @@ class WebhookSavePayload(BaseModel):
     clear_secret: bool = False
     http_method: str = "POST"
     headers: dict[str, str] = Field(default_factory=dict)
+    params: dict[str, Any] | None = None
     single_template: str = ""
     batch_template: str = ""
     is_enabled: bool = True
@@ -749,6 +750,7 @@ def create_api_router() -> APIRouter:
                 clear_secret=payload.clear_secret,
                 http_method=payload.http_method,
                 headers=payload.headers,
+                params=payload.params,
                 single_template=payload.single_template,
                 batch_template=payload.batch_template,
                 is_enabled=payload.is_enabled,

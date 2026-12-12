@@ -1,7 +1,34 @@
 import { useEffect, useState } from "react";
 import { KeyRound, Pencil, Plus, Power, RefreshCw, Save, Send, Shield, Trash2 } from "lucide-react";
 import { api, ApiClientError } from "../../api/client";
-import type { AuthUser, NotificationLogItem, WebhookChannelItem } from "../../api/types";
+import type {
+  AuthUser,
+  ChannelPresetType,
+  NotificationLogItem,
+  WebhookChannelItem,
+} from "../../api/types";
+
+const PRESET_LABELS: Record<ChannelPresetType, string> = {
+  FEISHU_CARD: "飞书交互卡片",
+  FEISHU_TEXT: "飞书纯文本",
+  TELEGRAM: "Telegram",
+  PUSHPLUS: "PushPlus",
+  BARK: "Bark",
+  MARKDOWN: "通用 Markdown",
+  CUSTOM_JSON: "自定义 JSON",
+};
+
+const DEFAULT_CHANNEL_NAMES: Record<ChannelPresetType, string> = {
+  FEISHU_CARD: "飞书盯盘机器人",
+  FEISHU_TEXT: "飞书纯文本通知",
+  TELEGRAM: "Telegram 盯盘通知",
+  PUSHPLUS: "PushPlus 微信通知",
+  BARK: "Bark 手机推送",
+  MARKDOWN: "群机器人通知",
+  CUSTOM_JSON: "自定义 Webhook",
+};
+
+const DEDICATED_PRESETS = new Set<ChannelPresetType>(["TELEGRAM", "PUSHPLUS", "BARK"]);
 
 const CUSTOM_JSON_EXAMPLE = JSON.stringify(
   {
@@ -105,17 +132,22 @@ export function NotificationLogsView({ alertTick = 0 }: { alertTick?: number }) 
 export function SettingsView({ user }: { user: AuthUser }) {
   const [channels, setChannels] = useState<WebhookChannelItem[]>([]);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [editingOrigPreset, setEditingOrigPreset] = useState<ChannelPresetType | null>(null);
   const [chName, setChName] = useState("飞书盯盘机器人");
-  const [presetType, setPresetType] = useState<
-    "FEISHU_CARD" | "FEISHU_TEXT" | "MARKDOWN" | "CUSTOM_JSON"
-  >("FEISHU_CARD");
+  const [presetType, setPresetType] = useState<ChannelPresetType>("FEISHU_CARD");
   const [httpMethod, setHttpMethod] = useState<"POST" | "PUT" | "GET">("POST");
   const [url, setUrl] = useState("");
   const [urlPlaceholder, setUrlPlaceholder] = useState(
     "https://open.feishu.cn/open-apis/bot/v2/hook/..."
   );
   const [secret, setSecret] = useState("");
+  const [editingSecretMasked, setEditingSecretMasked] = useState("");
   const [clearSecret, setClearSecret] = useState(false);
+  const [tgChatId, setTgChatId] = useState("");
+  const [tgApiBaseUrl, setTgApiBaseUrl] = useState("");
+  const [tgThreadId, setTgThreadId] = useState("");
+  const [ppTopic, setPpTopic] = useState("");
+  const [barkServerUrl, setBarkServerUrl] = useState("");
   const [headersText, setHeadersText] = useState("");
   const [singleTpl, setSingleTpl] = useState("");
   const [batchTpl, setBatchTpl] = useState("");
@@ -167,13 +199,20 @@ export function SettingsView({ user }: { user: AuthUser }) {
 
   const resetChannelForm = () => {
     setEditingId(null);
+    setEditingOrigPreset(null);
     setChName("飞书盯盘机器人");
     setPresetType("FEISHU_CARD");
     setHttpMethod("POST");
     setUrl("");
     setUrlPlaceholder("https://open.feishu.cn/open-apis/bot/v2/hook/...");
     setSecret("");
+    setEditingSecretMasked("");
     setClearSecret(false);
+    setTgChatId("");
+    setTgApiBaseUrl("");
+    setTgThreadId("");
+    setPpTopic("");
+    setBarkServerUrl("");
     setHeadersText("");
     setSingleTpl("");
     setBatchTpl("");
@@ -182,13 +221,20 @@ export function SettingsView({ user }: { user: AuthUser }) {
 
   const handleEditChannel = (c: WebhookChannelItem) => {
     setEditingId(c.id);
+    setEditingOrigPreset(c.preset_type);
     setChName(c.name);
     setPresetType(c.preset_type);
     setHttpMethod((c.http_method as "POST" | "PUT" | "GET") || "POST");
     setUrl("");
     setUrlPlaceholder(`保持原加密地址不变 (${c.url_masked})，需更换时输入新 URL`);
     setSecret("");
+    setEditingSecretMasked(c.secret_masked || "");
     setClearSecret(false);
+    setTgChatId(c.params?.chat_id != null ? String(c.params.chat_id) : "");
+    setTgApiBaseUrl(c.params?.api_base_url != null ? String(c.params.api_base_url) : "");
+    setTgThreadId(c.params?.message_thread_id != null ? String(c.params.message_thread_id) : "");
+    setPpTopic(c.params?.topic != null ? String(c.params.topic) : "");
+    setBarkServerUrl(c.params?.server_url != null ? String(c.params.server_url) : "");
     setHeadersText(
       c.headers && Object.keys(c.headers).length > 0 ? JSON.stringify(c.headers) : ""
     );
@@ -203,8 +249,9 @@ export function SettingsView({ user }: { user: AuthUser }) {
     e.preventDefault();
     setErr("");
     setMsg("");
+    const isDedicated = DEDICATED_PRESETS.has(presetType);
     let parsedHeaders: Record<string, string> = {};
-    if (headersText.trim()) {
+    if (!isDedicated && headersText.trim()) {
       try {
         const obj = JSON.parse(headersText.trim());
         if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
@@ -217,22 +264,40 @@ export function SettingsView({ user }: { user: AuthUser }) {
       }
     }
 
+    let channelParams: Record<string, unknown> | undefined;
+    if (presetType === "TELEGRAM") {
+      channelParams = {
+        chat_id: tgChatId.trim(),
+        api_base_url: tgApiBaseUrl.trim() || undefined,
+        message_thread_id: tgThreadId.trim() || undefined,
+      };
+    } else if (presetType === "PUSHPLUS") {
+      channelParams = {
+        topic: ppTopic.trim() || undefined,
+      };
+    } else if (presetType === "BARK") {
+      channelParams = {
+        server_url: barkServerUrl.trim() || undefined,
+      };
+    }
+
     try {
       await api.saveChannel({
         id: editingId ?? undefined,
         name: chName,
         preset_type: presetType,
-        http_method: httpMethod,
-        url: url.trim() || undefined,
-        secret: secret.trim() || undefined,
-        clear_secret: clearSecret,
+        http_method: isDedicated ? "POST" : httpMethod,
+        url: isDedicated ? undefined : url.trim() || undefined,
+        secret: clearSecret ? undefined : secret.trim() || undefined,
+        clear_secret: isDedicated ? false : clearSecret,
+        params: channelParams,
         headers: parsedHeaders,
-        single_template: singleTpl,
-        batch_template: batchTpl,
+        single_template: presetType === "CUSTOM_JSON" ? singleTpl : "",
+        batch_template: presetType === "CUSTOM_JSON" ? batchTpl : "",
         is_enabled: isEnabled,
       });
       resetChannelForm();
-      setMsg(editingId !== null ? "Webhook 通道配置已更新" : "Webhook 通知通道已加密保存");
+      setMsg(editingId !== null ? "通知渠道配置已更新" : "通知渠道已加密保存");
       reload();
     } catch (error) {
       setErr(error instanceof ApiClientError ? error.message : "保存失败");
@@ -246,6 +311,7 @@ export function SettingsView({ user }: { user: AuthUser }) {
         name: c.name,
         preset_type: c.preset_type,
         http_method: c.http_method,
+        params: c.params,
         headers: c.headers,
         single_template: c.single_template,
         batch_template: c.batch_template,
@@ -298,12 +364,12 @@ export function SettingsView({ user }: { user: AuthUser }) {
         </div>
       )}
 
-      {/* Universal Webhook & Feishu Bot Configuration */}
+      {/* Pluggable Multi-Channel Notification Configuration */}
       <section className="space-y-4 rounded-xl border border-[var(--qp-border)] bg-[var(--qp-surface)] p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-bold">
-              {editingId !== null ? `编辑 Webhook 通道 #${editingId}` : "Webhook 通知渠道"}
+              {editingId !== null ? `编辑通知渠道 #${editingId}` : "消息通知渠道"}
             </h3>
           </div>
           {editingId !== null && (
@@ -327,18 +393,25 @@ export function SettingsView({ user }: { user: AuthUser }) {
               className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2"
             />
           </div>
-          <div className="grid grid-cols-3 gap-2">
-            <div className="col-span-2">
-              <label className="mb-1 block text-[var(--qp-muted)]">消息格式</label>
+          <div className={DEDICATED_PRESETS.has(presetType) ? "" : "grid grid-cols-3 gap-2"}>
+            <div className={DEDICATED_PRESETS.has(presetType) ? "" : "col-span-2"}>
+              <label className="mb-1 block text-[var(--qp-muted)]">渠道类型</label>
               <select
                 value={presetType}
                 onChange={(e) => {
-                  const next = e.target.value as
-                    | "FEISHU_CARD"
-                    | "FEISHU_TEXT"
-                    | "MARKDOWN"
-                    | "CUSTOM_JSON";
+                  const next = e.target.value as ChannelPresetType;
+                  const prevDefault = DEFAULT_CHANNEL_NAMES[presetType];
+                  const incompatibleFamily =
+                    presetType !== next &&
+                    (DEDICATED_PRESETS.has(presetType) || DEDICATED_PRESETS.has(next));
                   setPresetType(next);
+                  if (incompatibleFamily) {
+                    setSecret("");
+                    setClearSecret(false);
+                  }
+                  if (editingId === null && (!chName.trim() || chName === prevDefault)) {
+                    setChName(DEFAULT_CHANNEL_NAMES[next]);
+                  }
                   if (next === "CUSTOM_JSON" && !singleTpl) {
                     setSingleTpl(CUSTOM_JSON_EXAMPLE);
                   }
@@ -347,92 +420,226 @@ export function SettingsView({ user }: { user: AuthUser }) {
               >
                 <option value="FEISHU_CARD">飞书交互卡片</option>
                 <option value="FEISHU_TEXT">飞书纯文本</option>
+                <option value="TELEGRAM">Telegram</option>
+                <option value="PUSHPLUS">PushPlus</option>
+                <option value="BARK">Bark</option>
                 <option value="MARKDOWN">通用 Markdown</option>
                 <option value="CUSTOM_JSON">自定义 JSON</option>
               </select>
             </div>
-            <div>
-              <label className="mb-1 block text-[var(--qp-muted)]">HTTP 方法</label>
-              <select
-                value={httpMethod}
-                onChange={(e) => setHttpMethod(e.target.value as "POST" | "PUT" | "GET")}
-                className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-2.5 py-2 font-mono"
-              >
-                <option value="POST">POST</option>
-                <option value="PUT">PUT</option>
-                <option value="GET">GET</option>
-              </select>
-            </div>
+            {!DEDICATED_PRESETS.has(presetType) && (
+              <div>
+                <label className="mb-1 block text-[var(--qp-muted)]">HTTP 方法</label>
+                <select
+                  value={httpMethod}
+                  onChange={(e) => setHttpMethod(e.target.value as "POST" | "PUT" | "GET")}
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-2.5 py-2 font-mono"
+                >
+                  <option value="POST">POST</option>
+                  <option value="PUT">PUT</option>
+                  <option value="GET">GET</option>
+                </select>
+              </div>
+            )}
           </div>
 
-          <div>
-            <label className="mb-1 block text-[var(--qp-muted)]">Webhook URL</label>
-            <input
-              required={editingId === null}
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder={urlPlaceholder}
-              className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
-            />
-          </div>
-          <div>
-            <div className="mb-1 flex items-center justify-between">
-              <label className="text-[var(--qp-muted)]">签名密钥 Secret</label>
-              {editingId !== null && (
-                <label className="flex items-center gap-1 text-[11px] text-amber-500">
-                  <input
-                    type="checkbox"
-                    checked={clearSecret}
-                    onChange={(e) => setClearSecret(e.target.checked)}
-                  />
-                  <span>清除已有密钥</span>
-                </label>
-              )}
-            </div>
-            <input
-              type="password"
-              disabled={clearSecret}
-              value={secret}
-              onChange={(e) => setSecret(e.target.value)}
-              placeholder={
-                editingId !== null ? "留空保持原密钥不变，输入则更新" : "留空表示不启用签名"
-              }
-              className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono disabled:opacity-50"
-            />
-          </div>
-
-          <div className="md:col-span-2">
-            <label className="mb-1 block text-[var(--qp-muted)]">自定义请求头 (JSON)</label>
-            <input
-              value={headersText}
-              onChange={(e) => setHeadersText(e.target.value)}
-              placeholder='{"X-Custom-Source": "QPanel"}'
-              className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
-            />
-          </div>
-
-          {presetType === "CUSTOM_JSON" && (
+          {presetType === "TELEGRAM" && (
             <>
               <div>
-                <label className="mb-1 block text-[var(--qp-muted)]">单条消息模板</label>
-                <textarea
-                  rows={3}
-                  value={singleTpl}
-                  onChange={(e) => setSingleTpl(e.target.value)}
-                  placeholder={CUSTOM_JSON_EXAMPLE}
-                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] p-2.5 font-mono"
+                <label className="mb-1 block text-[var(--qp-muted)]">Bot Token</label>
+                <input
+                  type="password"
+                  required={editingId === null || editingOrigPreset !== "TELEGRAM"}
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  placeholder={
+                    editingId !== null && editingOrigPreset === "TELEGRAM"
+                      ? `留空保持原密钥不变${editingSecretMasked ? ` (${editingSecretMasked})` : ""}`
+                      : "123456789:ABCdefGHIjklMNOpqrsTUVwxyz"
+                  }
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[var(--qp-muted)]">批量汇总模板</label>
-                <textarea
-                  rows={3}
-                  value={batchTpl}
-                  onChange={(e) => setBatchTpl(e.target.value)}
-                  placeholder='留空默认复用单条模板，例如 {"title": "{{title}}", "body": "{{summary}}"}'
-                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] p-2.5 font-mono"
+                <label className="mb-1 block text-[var(--qp-muted)]">Chat ID</label>
+                <input
+                  required
+                  value={tgChatId}
+                  onChange={(e) => setTgChatId(e.target.value)}
+                  placeholder="-1001234567890 或 @channel_name"
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
                 />
               </div>
+              <div>
+                <label className="mb-1 block text-[var(--qp-muted)]">API 地址</label>
+                <input
+                  value={tgApiBaseUrl}
+                  onChange={(e) => setTgApiBaseUrl(e.target.value)}
+                  placeholder="https://api.telegram.org"
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[var(--qp-muted)]">话题 ID</label>
+                <input
+                  value={tgThreadId}
+                  onChange={(e) => setTgThreadId(e.target.value)}
+                  placeholder="选填，群组子话题正整数 ID"
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
+                />
+              </div>
+            </>
+          )}
+
+          {presetType === "PUSHPLUS" && (
+            <>
+              <div>
+                <label className="mb-1 block text-[var(--qp-muted)]">Token</label>
+                <input
+                  type="password"
+                  required={editingId === null || editingOrigPreset !== "PUSHPLUS"}
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  placeholder={
+                    editingId !== null && editingOrigPreset === "PUSHPLUS"
+                      ? `留空保持原密钥不变${editingSecretMasked ? ` (${editingSecretMasked})` : ""}`
+                      : "输入 PushPlus Token"
+                  }
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[var(--qp-muted)]">群组编码</label>
+                <input
+                  value={ppTopic}
+                  onChange={(e) => setPpTopic(e.target.value)}
+                  placeholder="选填，一对多 topic 编码"
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
+                />
+              </div>
+            </>
+          )}
+
+          {presetType === "BARK" && (
+            <>
+              <div>
+                <label className="mb-1 block text-[var(--qp-muted)]">Device Key</label>
+                <input
+                  type="password"
+                  required={editingId === null || editingOrigPreset !== "BARK"}
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  placeholder={
+                    editingId !== null && editingOrigPreset === "BARK"
+                      ? `留空保持原密钥不变${editingSecretMasked ? ` (${editingSecretMasked})` : ""}`
+                      : "输入 Bark 设备密钥"
+                  }
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[var(--qp-muted)]">服务地址</label>
+                <input
+                  value={barkServerUrl}
+                  onChange={(e) => setBarkServerUrl(e.target.value)}
+                  placeholder="https://api.day.app"
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
+                />
+              </div>
+            </>
+          )}
+
+          {!DEDICATED_PRESETS.has(presetType) && (
+            <>
+              <div>
+                <label className="mb-1 block text-[var(--qp-muted)]">Webhook URL</label>
+                <input
+                  required={
+                    editingId === null ||
+                    editingOrigPreset === null ||
+                    DEDICATED_PRESETS.has(editingOrigPreset)
+                  }
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder={
+                    editingId !== null &&
+                    editingOrigPreset !== null &&
+                    !DEDICATED_PRESETS.has(editingOrigPreset)
+                      ? urlPlaceholder
+                      : "https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                  }
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="text-[var(--qp-muted)]">签名密钥 Secret</label>
+                  {editingId !== null &&
+                    editingOrigPreset !== null &&
+                    !DEDICATED_PRESETS.has(editingOrigPreset) && (
+                      <label className="flex items-center gap-1 text-[11px] text-amber-500">
+                        <input
+                          type="checkbox"
+                          checked={clearSecret}
+                          onChange={(e) => {
+                            setClearSecret(e.target.checked);
+                            if (e.target.checked) setSecret("");
+                          }}
+                        />
+                        <span>清除已有密钥</span>
+                      </label>
+                    )}
+                </div>
+                <input
+                  type="password"
+                  disabled={clearSecret}
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  placeholder={
+                    editingId !== null &&
+                    editingOrigPreset !== null &&
+                    !DEDICATED_PRESETS.has(editingOrigPreset)
+                      ? `留空保持原密钥不变${editingSecretMasked ? ` (${editingSecretMasked})` : ""}`
+                      : "留空表示不启用签名"
+                  }
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono disabled:opacity-50"
+                />
+              </div>
+
+              <div className="md:col-span-2">
+                <label className="mb-1 block text-[var(--qp-muted)]">自定义请求头 (JSON)</label>
+                <input
+                  value={headersText}
+                  onChange={(e) => setHeadersText(e.target.value)}
+                  placeholder='{"X-Custom-Source": "QPanel"}'
+                  className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] px-3 py-2 font-mono"
+                />
+              </div>
+
+              {presetType === "CUSTOM_JSON" && (
+                <>
+                  <div>
+                    <label className="mb-1 block text-[var(--qp-muted)]">单条消息模板</label>
+                    <textarea
+                      rows={3}
+                      value={singleTpl}
+                      onChange={(e) => setSingleTpl(e.target.value)}
+                      placeholder={CUSTOM_JSON_EXAMPLE}
+                      className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] p-2.5 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[var(--qp-muted)]">批量汇总模板</label>
+                    <textarea
+                      rows={3}
+                      value={batchTpl}
+                      onChange={(e) => setBatchTpl(e.target.value)}
+                      placeholder='留空默认复用单条模板，例如 {"title": "{{title}}", "body": "{{summary}}"}'
+                      className="w-full rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)] p-2.5 font-mono"
+                    />
+                  </div>
+                </>
+              )}
             </>
           )}
 
@@ -450,69 +657,73 @@ export function SettingsView({ user }: { user: AuthUser }) {
         {/* Saved Channels List */}
         {channels.length > 0 && (
           <div className="divide-y divide-[var(--qp-border)] rounded-lg border border-[var(--qp-border)] bg-[var(--qp-bg)]">
-            {channels.map((c) => (
-              <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2 font-semibold">
-                    <span>{c.name}</span>
-                    <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] text-blue-500 dark:text-blue-400">
-                      {c.http_method} · {c.preset_type}
-                    </span>
-                    {c.has_secret && (
-                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-500 dark:text-emerald-400">
-                        HMAC 加签
+            {channels.map((c) => {
+              const isDedicated = DEDICATED_PRESETS.has(c.preset_type);
+              const presetLabel = PRESET_LABELS[c.preset_type] || c.preset_type;
+              return (
+                <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 font-semibold">
+                      <span>{c.name}</span>
+                      <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] text-blue-500 dark:text-blue-400">
+                        {isDedicated ? presetLabel : `${c.http_method} · ${presetLabel}`}
                       </span>
-                    )}
-                    <span
-                      className={`rounded px-1.5 py-0.5 text-[10px] ${
-                        c.is_enabled ? "qp-badge-positive" : "qp-badge-neutral"
-                      }`}
-                    >
-                      {c.is_enabled ? "启用中" : "已停用"}
-                    </span>
+                      {c.has_secret && (
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-500 dark:text-emerald-400">
+                          {isDedicated ? "密钥已加密" : "HMAC 加签"}
+                        </span>
+                      )}
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] ${
+                          c.is_enabled ? "qp-badge-positive" : "qp-badge-neutral"
+                        }`}
+                      >
+                        {c.is_enabled ? "启用中" : "已停用"}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--qp-muted)]">{c.url_masked}</div>
                   </div>
-                  <div className="font-mono text-[11px] text-[var(--qp-muted)]">{c.url_masked}</div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleTest(c.id)}
+                      className="flex items-center gap-1 rounded border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-blue-500 hover:bg-blue-500/20 dark:text-blue-400"
+                    >
+                      <Send className="h-3 w-3" />
+                      <span>测试</span>
+                    </button>
+                    <button
+                      type="button"
+                      title={c.is_enabled ? "停用该通道" : "启用该通道"}
+                      onClick={() => handleToggleChannel(c)}
+                      className="rounded p-1.5 text-[var(--qp-muted)] hover:bg-[var(--qp-surface-2)] hover:text-[var(--qp-text)]"
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      title="编辑通道"
+                      onClick={() => handleEditChannel(c)}
+                      className="rounded p-1.5 text-[var(--qp-muted)] hover:bg-[var(--qp-surface-2)] hover:text-[var(--qp-text)]"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      title="删除通道"
+                      onClick={async () => {
+                        await api.deleteChannel(c.id);
+                        if (editingId === c.id) resetChannelForm();
+                        reload();
+                      }}
+                      className="rounded p-1.5 text-[var(--qp-muted)] hover:bg-red-500/15 hover:text-red-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => handleTest(c.id)}
-                    className="flex items-center gap-1 rounded border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-blue-500 hover:bg-blue-500/20 dark:text-blue-400"
-                  >
-                    <Send className="h-3 w-3" />
-                    <span>发送测试</span>
-                  </button>
-                  <button
-                    type="button"
-                    title={c.is_enabled ? "停用该通道" : "启用该通道"}
-                    onClick={() => handleToggleChannel(c)}
-                    className="rounded p-1.5 text-[var(--qp-muted)] hover:bg-[var(--qp-surface-2)] hover:text-[var(--qp-text)]"
-                  >
-                    <Power className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    title="编辑通道"
-                    onClick={() => handleEditChannel(c)}
-                    className="rounded p-1.5 text-[var(--qp-muted)] hover:bg-[var(--qp-surface-2)] hover:text-[var(--qp-text)]"
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    title="删除通道"
-                    onClick={async () => {
-                      await api.deleteChannel(c.id);
-                      if (editingId === c.id) resetChannelForm();
-                      reload();
-                    }}
-                    className="rounded p-1.5 text-[var(--qp-muted)] hover:bg-red-500/15 hover:text-red-400"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

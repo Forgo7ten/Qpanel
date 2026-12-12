@@ -228,6 +228,7 @@ def upgrade() -> None:
             sa.Column("encrypted_secret", sa.Text(), nullable=False),
             sa.Column("has_secret", sa.Boolean(), nullable=False),
             sa.Column("headers_json", sa.JSON(), nullable=False),
+            sa.Column("params_json", sa.JSON(), nullable=False, server_default="{}"),
             sa.Column("single_template", sa.Text(), nullable=False),
             sa.Column("batch_template", sa.Text(), nullable=False),
             sa.Column("is_enabled", sa.Boolean(), nullable=False),

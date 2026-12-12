@@ -32,6 +32,6 @@ def build_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessio
 
 
 async def init_schema(engine: AsyncEngine) -> None:
-    """Idempotently ensure schema tables exist on fresh startup."""
+    """Idempotently ensure schema tables exist on startup."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

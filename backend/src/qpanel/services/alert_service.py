@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import math
+import re
 from collections import defaultdict
 from datetime import UTC, timedelta
 from typing import Any
@@ -14,6 +15,8 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from qpanel.adapters.formula import FormulaCompileError
+from qpanel.adapters.notifiers.channels import normalize_bark_server_url
+from qpanel.adapters.notifiers.safe_client import redact_sensitive_text
 from qpanel.core.clock import FLOAT_EPSILON, MARKET_TIMEZONES, MarketClock
 from qpanel.core.events import EventBus
 from qpanel.core.security import SecretDecryptionError, SecretVault
@@ -63,6 +66,26 @@ def mask_webhook_url(raw_url: str) -> str:
     if len(text) <= 24:
         return f"{text[:8]}***"
     return f"{text[:22]}...{text[-6:]}"
+
+
+def mask_secret_token(raw_secret: str) -> str:
+    text = raw_secret.strip()
+    if not text:
+        return ""
+    if len(text) <= 4:
+        return "***"
+    if len(text) <= 8:
+        return f"{text[0]}***{text[-1]}"
+    return f"{text[:4]}***{text[-4:]}"
+
+
+_DEDICATED_SECRET_PRESETS = frozenset(
+    {WebhookPreset.TELEGRAM, WebhookPreset.PUSHPLUS, WebhookPreset.BARK}
+)
+_TELEGRAM_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
+_TELEGRAM_CHAT_ID_RE = re.compile(r"^(@[A-Za-z0-9_]{4,}|-?\d+)$")
+_PUSHPLUS_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_BARK_DEVICE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{6,128}$")
 
 
 def _validate_webhook_url_syntax(
@@ -313,6 +336,7 @@ class AlertService:
         clear_secret: bool = False,
         http_method: str = "POST",
         headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
         single_template: str = "",
         batch_template: str = "",
         is_enabled: bool = True,
@@ -321,53 +345,124 @@ class AlertService:
         clean_name = name.strip()
         if not clean_name or len(clean_name) > 48:
             raise AlertError("INVALID_NAME", "通道名称须在 1~48 个字符之间")
-        preset = WebhookPreset(preset_type.upper())
-        method = http_method.upper()
-        if method not in ("POST", "PUT", "GET"):
-            raise AlertError("INVALID_METHOD", "仅支持 POST / PUT / GET 请求方法")
+        preset = WebhookPreset(preset_type.strip().upper())
 
-        clean_url = (
-            _validate_webhook_url_syntax(
-                url,
-                allow_private=self._allow_private_webhook,
-                allowed_cidrs_csv=self._allowed_private_cidrs_csv,
-            )
-            if (url and url.strip())
-            else None
-        )
+        if preset in _DEDICATED_SECRET_PRESETS:
+            method = "POST"
+            if clear_secret:
+                raise AlertError("SECRET_REQUIRED", f"{preset.value} 渠道必须保留有效密钥，不能清空密钥")
+        else:
+            method = http_method.upper()
+            if method not in ("POST", "PUT", "GET"):
+                raise AlertError("INVALID_METHOD", "仅支持 POST / PUT / GET 请求方法")
+
+        incoming_secret = (secret or "").strip()
+        if incoming_secret:
+            self._validate_channel_secret(preset, incoming_secret)
+
         clean_headers = {str(k).strip(): str(v) for k, v in (headers or {}).items() if str(k).strip()}
-
         aad = f"user:{actor.id}:webhook"
         quotas = await self._auth.get_user_quotas()
 
         async with self._session_factory() as session:
+            existing_row: WebhookChannel | None = None
             if channel_id is not None:
-                row = await session.scalar(
+                existing_row = await session.scalar(
                     select(WebhookChannel).where(
                         WebhookChannel.id == channel_id, WebhookChannel.user_id == actor.id
                     )
                 )
-                if row is None:
+                if existing_row is None:
                     raise AlertError("NOT_FOUND", "通知通道不存在")
-                row.name = clean_name
-                row.preset_type = preset.value
-                row.http_method = method
-                row.headers_json = clean_headers
-                row.single_template = single_template
-                row.batch_template = batch_template
-                row.is_enabled = is_enabled
-                if clean_url:
-                    row.encrypted_url = self._vault.encrypt(clean_url, aad=aad)
-                    row.url_masked = mask_webhook_url(clean_url)
-                if clear_secret:
-                    row.encrypted_secret = ""
-                    row.has_secret = False
-                elif secret and secret.strip():
-                    row.encrypted_secret = self._vault.encrypt(secret.strip(), aad=aad)
-                    row.has_secret = True
+
+            orig_raw_params = dict((existing_row.params_json if existing_row else None) or {})
+            orig_secret_masked = str(orig_raw_params.pop("secret_masked", ""))
+            orig_preset_str = existing_row.preset_type if existing_row is not None else ""
+            same_preset = existing_row is not None and orig_preset_str == preset.value
+            orig_is_dedicated = orig_preset_str in {p.value for p in _DEDICATED_SECRET_PRESETS}
+            compatible_webhook_family = (
+                existing_row is not None
+                and (not orig_is_dedicated)
+                and (preset not in _DEDICATED_SECRET_PRESETS)
+            )
+            can_reuse_secret = same_preset or compatible_webhook_family
+
+            if preset != WebhookPreset.CUSTOM_JSON:
+                single_template = ""
+                batch_template = ""
+
+            # Resolve secret & masked summary (supporting edit-without-retyping and quick toggle)
+            if clear_secret and preset not in _DEDICATED_SECRET_PRESETS:
+                enc_secret = ""
+                has_secret = False
+                secret_masked = ""
+            elif incoming_secret:
+                enc_secret = self._vault.encrypt(incoming_secret, aad=aad)
+                has_secret = True
+                secret_masked = mask_secret_token(incoming_secret)
+            elif clear_secret and preset in _DEDICATED_SECRET_PRESETS:
+                raise AlertError("SECRET_REQUIRED", "该渠道类型必须配置有效凭据密钥，不支持清除密钥")
+            elif existing_row is not None and can_reuse_secret and existing_row.encrypted_secret:
+                enc_secret = existing_row.encrypted_secret
+                has_secret = True
+                if orig_secret_masked:
+                    secret_masked = orig_secret_masked
+                else:
+                    try:
+                        secret_masked = mask_secret_token(
+                            self._vault.decrypt(existing_row.encrypted_secret, aad=aad)
+                        )
+                    except SecretDecryptionError:
+                        secret_masked = "***"
+            elif preset in _DEDICATED_SECRET_PRESETS:
+                label_map = {
+                    WebhookPreset.TELEGRAM: "Telegram Bot Token",
+                    WebhookPreset.PUSHPLUS: "PushPlus Token",
+                    WebhookPreset.BARK: "Bark Device Key",
+                }
+                raise AlertError("SECRET_REQUIRED", f"请填写有效的 {label_map[preset]}")
             else:
-                if not clean_url:
-                    raise AlertError("URL_REQUIRED", "新建 Webhook 通道必须提供 URL")
+                enc_secret = existing_row.encrypted_secret if (existing_row and can_reuse_secret) else ""
+                has_secret = bool(enc_secret)
+                secret_masked = orig_secret_masked if has_secret else ""
+
+            if params is None and same_preset:
+                candidate_params = orig_raw_params
+            else:
+                candidate_params = {
+                    k: v for k, v in (params or {}).items() if k != "secret_masked"
+                }
+
+            clean_params, derived_url, derived_masked = self._prepare_channel_target(
+                preset=preset,
+                raw_url=url,
+                raw_params=candidate_params,
+                secret_masked=secret_masked,
+                existing_row=existing_row if (same_preset or compatible_webhook_family) else None,
+            )
+
+            stored_params = dict(clean_params)
+            if secret_masked:
+                stored_params["secret_masked"] = secret_masked
+
+            if existing_row is not None:
+                existing_row.name = clean_name
+                existing_row.preset_type = preset.value
+                existing_row.http_method = method
+                existing_row.headers_json = clean_headers
+                existing_row.params_json = stored_params
+                existing_row.single_template = single_template
+                existing_row.batch_template = batch_template
+                existing_row.is_enabled = is_enabled
+                existing_row.encrypted_secret = enc_secret
+                existing_row.has_secret = has_secret
+                if derived_url is not None:
+                    existing_row.encrypted_url = self._vault.encrypt(derived_url, aad=aad)
+                if derived_masked is not None:
+                    existing_row.url_masked = derived_masked
+                row = existing_row
+            else:
+                assert derived_url is not None and derived_masked is not None
                 cnt = int(
                     (
                         await session.scalar(
@@ -379,19 +474,19 @@ class AlertService:
                     or 0
                 )
                 if actor.role != UserRole.ADMIN and cnt >= quotas["max_webhooks"]:
-                    raise AlertError("QUOTA_EXCEEDED", f"Webhook 通道数已达上限（{quotas['max_webhooks']} 个）")
+                    raise AlertError("QUOTA_EXCEEDED", f"通知通道数已达上限（{quotas['max_webhooks']} 个）")
 
-                enc_secret = self._vault.encrypt(secret.strip(), aad=aad) if (secret and secret.strip()) else ""
                 row = WebhookChannel(
                     user_id=actor.id,
                     name=clean_name,
                     preset_type=preset.value,
                     http_method=method,
-                    encrypted_url=self._vault.encrypt(clean_url, aad=aad),
-                    url_masked=mask_webhook_url(clean_url),
+                    encrypted_url=self._vault.encrypt(derived_url, aad=aad),
+                    url_masked=derived_masked,
                     encrypted_secret=enc_secret,
-                    has_secret=bool(enc_secret),
+                    has_secret=has_secret,
                     headers_json=clean_headers,
+                    params_json=stored_params,
                     single_template=single_template,
                     batch_template=batch_template,
                     is_enabled=is_enabled,
@@ -401,6 +496,118 @@ class AlertService:
 
             await session.commit()
             return self._serialize_channel(row)
+
+    @staticmethod
+    def _validate_channel_secret(preset: WebhookPreset, raw_secret: str) -> None:
+        if preset == WebhookPreset.TELEGRAM:
+            if not _TELEGRAM_TOKEN_RE.fullmatch(raw_secret):
+                raise AlertError(
+                    "INVALID_TELEGRAM_TOKEN",
+                    "Telegram Bot Token 格式无效（应形如 123456789:ABCdef...）",
+                )
+        elif preset == WebhookPreset.PUSHPLUS:
+            if not _PUSHPLUS_TOKEN_RE.fullmatch(raw_secret):
+                raise AlertError(
+                    "INVALID_PUSHPLUS_TOKEN",
+                    "PushPlus Token 格式无效（需为 8~128 位字母、数字、下划线或连字符）",
+                )
+        elif preset == WebhookPreset.BARK:
+            if "http://" in raw_secret.lower() or "https://" in raw_secret.lower() or "/" in raw_secret:
+                raise AlertError(
+                    "INVALID_BARK_KEY",
+                    "Bark Device Key 仅需填写设备密钥本身，请勿填入完整 URL 或斜杠",
+                )
+            if not _BARK_DEVICE_KEY_RE.fullmatch(raw_secret):
+                raise AlertError(
+                    "INVALID_BARK_KEY",
+                    "Bark Device Key 格式无效（需为 6~128 位字母、数字、下划线或连字符）",
+                )
+
+    def _prepare_channel_target(
+        self,
+        *,
+        preset: WebhookPreset,
+        raw_url: str | None,
+        raw_params: dict[str, Any],
+        secret_masked: str,
+        existing_row: WebhookChannel | None,
+    ) -> tuple[dict[str, Any], str | None, str | None]:
+        if preset == WebhookPreset.TELEGRAM:
+            chat_id = str(raw_params.get("chat_id") or "").strip()
+            if not chat_id or not _TELEGRAM_CHAT_ID_RE.fullmatch(chat_id):
+                raise AlertError(
+                    "INVALID_TELEGRAM_CHAT_ID",
+                    "Telegram Chat ID 必填，须为数字 ID（如 -1001234567890）或 @频道名",
+                )
+            raw_api_base = str(raw_params.get("api_base_url") or "").strip()
+            api_base_url = (raw_api_base or "https://api.telegram.org").rstrip("/")
+            parsed_api = urlparse(api_base_url)
+            if "/bot" in (parsed_api.path or "").lower():
+                raise AlertError(
+                    "INVALID_TELEGRAM_API_URL",
+                    "Telegram API 地址请勿包含 /bot 路径（仅填网关根地址，如 https://api.telegram.org）",
+                )
+            api_base_url = _validate_webhook_url_syntax(
+                api_base_url,
+                allow_private=self._allow_private_webhook,
+                allowed_cidrs_csv=self._allowed_private_cidrs_csv,
+            )
+
+            clean_params: dict[str, Any] = {
+                "chat_id": chat_id,
+                "api_base_url": api_base_url,
+            }
+            raw_tid = raw_params.get("message_thread_id")
+            if raw_tid is not None and str(raw_tid).strip() != "":
+                if isinstance(raw_tid, bool):
+                    raise AlertError("INVALID_TELEGRAM_THREAD_ID", "Telegram 话题 ID 必须为正整数")
+                try:
+                    tid = int(str(raw_tid).strip())
+                except ValueError as exc:
+                    raise AlertError("INVALID_TELEGRAM_THREAD_ID", "Telegram 话题 ID 必须为正整数") from exc
+                if tid <= 0:
+                    raise AlertError("INVALID_TELEGRAM_THREAD_ID", "Telegram 话题 ID 必须为正整数")
+                clean_params["message_thread_id"] = tid
+
+            masked = f"{api_base_url} · Chat {chat_id} · {secret_masked}"[:128]
+            return clean_params, api_base_url, masked
+
+        if preset == WebhookPreset.PUSHPLUS:
+            topic = str(raw_params.get("topic") or "").strip()
+            if len(topic) > 64:
+                raise AlertError("INVALID_PUSHPLUS_TOPIC", "PushPlus 群组编码长度不能超过 64 个字符")
+            clean_params = {"topic": topic} if topic else {}
+            target_url = "https://www.pushplus.plus/send"
+            topic_part = f" · Topic {topic}" if topic else ""
+            masked = f"https://www.pushplus.plus{topic_part} · {secret_masked}"[:128]
+            return clean_params, target_url, masked
+
+        if preset == WebhookPreset.BARK:
+            raw_server = str(raw_params.get("server_url") or "").strip()
+            server_url = normalize_bark_server_url(raw_server)
+            server_url = _validate_webhook_url_syntax(
+                server_url,
+                allow_private=self._allow_private_webhook,
+                allowed_cidrs_csv=self._allowed_private_cidrs_csv,
+            )
+            clean_params = {"server_url": server_url}
+            target_url = f"{server_url}/push"
+            masked = f"{server_url} · Key {secret_masked}"[:128]
+            return clean_params, target_url, masked
+
+        clean_url = (
+            _validate_webhook_url_syntax(
+                raw_url,
+                allow_private=self._allow_private_webhook,
+                allowed_cidrs_csv=self._allowed_private_cidrs_csv,
+            )
+            if (raw_url and raw_url.strip())
+            else None
+        )
+        if clean_url is None and existing_row is None:
+            raise AlertError("URL_REQUIRED", "新建 Webhook 通道必须提供 URL")
+        masked_url = mask_webhook_url(clean_url) if clean_url else None
+        return {}, clean_url, masked_url
 
     async def delete_channel(self, actor: AuthenticatedUser, channel_id: int) -> None:
         async with self._session_factory() as session:
@@ -1185,7 +1392,8 @@ class AlertService:
         except NotificationDeliveryError as exc:
             err_code, retryable = exc.code, exc.retryable
         except Exception as exc:
-            logger.warning("Unexpected webhook delivery error for log %d: %s", log_id, exc)
+            safe_err = redact_sensitive_text(str(exc), secret=str(cfg.get("secret", "")))
+            logger.warning("Unexpected webhook delivery error for log %d: %s", log_id, safe_err)
             err_code, retryable = "DELIVERY_EXCEPTION", False
 
         backoff_seconds = (30, 120, 600)
@@ -1301,18 +1509,24 @@ class AlertService:
 
     def _decrypt_channel_config(self, row: WebhookChannel) -> dict[str, Any]:
         aad = f"user:{row.user_id}:webhook"
+        clean_params = {
+            k: v for k, v in dict(row.params_json or {}).items() if k != "secret_masked"
+        }
         return {
             "url": self._vault.decrypt(row.encrypted_url, aad=aad),
             "secret": self._vault.decrypt(row.encrypted_secret, aad=aad) if row.encrypted_secret else "",
             "preset_type": row.preset_type,
             "http_method": row.http_method,
             "headers": dict(row.headers_json or {}),
+            "params": clean_params,
             "single_template": row.single_template,
             "batch_template": row.batch_template,
         }
 
     @staticmethod
     def _serialize_channel(r: WebhookChannel) -> dict[str, Any]:
+        raw_params = dict(r.params_json or {})
+        secret_masked = str(raw_params.pop("secret_masked", ""))
         return {
             "id": r.id,
             "name": r.name,
@@ -1320,6 +1534,8 @@ class AlertService:
             "http_method": r.http_method,
             "url_masked": r.url_masked,
             "has_secret": r.has_secret,
+            "secret_masked": secret_masked,
+            "params": raw_params,
             "headers": dict(r.headers_json or {}),
             "single_template": r.single_template,
             "batch_template": r.batch_template,

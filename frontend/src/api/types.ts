@@ -136,17 +136,43 @@ export interface AlertRuleItem {
   created_at: string;
 }
 
+export type ChannelPresetType =
+  | "FEISHU_CARD"
+  | "FEISHU_TEXT"
+  | "TELEGRAM"
+  | "PUSHPLUS"
+  | "BARK"
+  | "MARKDOWN"
+  | "CUSTOM_JSON";
+
 export interface WebhookChannelItem {
   id: number;
   name: string;
-  preset_type: "FEISHU_CARD" | "FEISHU_TEXT" | "CUSTOM_JSON" | "MARKDOWN";
+  preset_type: ChannelPresetType;
   http_method: string;
   url_masked: string;
   has_secret: boolean;
+  secret_masked: string;
+  params: Record<string, unknown>;
   headers: Record<string, string>;
   single_template: string;
   batch_template: string;
   is_enabled: boolean;
+}
+
+export interface WebhookChannelSavePayload {
+  id?: number;
+  name: string;
+  preset_type: ChannelPresetType;
+  http_method?: string;
+  url?: string;
+  secret?: string;
+  clear_secret?: boolean;
+  params?: Record<string, unknown>;
+  headers?: Record<string, string>;
+  single_template?: string;
+  batch_template?: string;
+  is_enabled?: boolean;
 }
 
 export interface NotificationLogItem {

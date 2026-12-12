@@ -14,6 +14,7 @@ import type {
   WatchGroup,
   WatchTableData,
   WebhookChannelItem,
+  WebhookChannelSavePayload,
 } from "./types";
 
 export class ApiClientError extends Error {
@@ -263,7 +264,7 @@ export const api = {
 
   listChannels: () => request<WebhookChannelItem[]>("/notifications/channels"),
 
-  saveChannel: (payload: Record<string, unknown>) =>
+  saveChannel: (payload: WebhookChannelSavePayload | Record<string, unknown>) =>
     request<WebhookChannelItem>("/notifications/channels", {
       method: "POST",
       body: JSON.stringify(payload),

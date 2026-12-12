@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import socket
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -10,6 +12,7 @@ import httpx
 import pytest
 
 from qpanel.adapters.notifiers.webhook import (
+    UniversalWebhookSender,
     compute_feishu_hmac_sign,
     validate_webhook_url_ssrf,
 )
@@ -654,5 +657,555 @@ async def test_intraday_1m_avgp_macd_t0_alert_and_preview() -> None:
 
             intra_res = await container.scheduler.run_intraday_cycle(force=True)
             assert intra_res["alerts"] == 1
+    finally:
+        await container.shutdown()
+
+
+def _install_mock_public_dns(monkeypatch: pytest.MonkeyPatch, host_ip_map: dict[str, str]) -> None:
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _fake_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        h = str(host)
+        if h in host_ip_map:
+            ip = host_ip_map[h]
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, int(port or 443)))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+
+async def test_telegram_plugin_html_escape_batch_truncation_token_redaction_and_ssrf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_mock_public_dns(
+        monkeypatch,
+        {
+            "api.telegram.org": "149.154.167.220",
+            "rebind-internal.example.com": "10.0.0.25",
+        },
+    )
+    bot_token = "7123456789:AAHsecretBotTokenValue1234567890AbCd"
+    captured: list[tuple[str, dict[str, Any]]] = []
+    mode_box = ["ok"]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append((str(request.url), body))
+        if mode_box[0] == "ok":
+            # Realistic Telegram HTTP 200 payload echoes the full sent Message + entities (> 8KB on batch digests)
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": {
+                        "message_id": 101,
+                        "text": body["text"],
+                        "entities": [
+                            {"offset": idx * 8, "length": 4, "type": "bold"} for idx in range(90)
+                        ],
+                    },
+                },
+            )
+        if mode_box[0] == "bad_chat_echo_token":
+            return httpx.Response(
+                400,
+                json={
+                    "ok": False,
+                    "error_code": 400,
+                    "description": f"Bad Request: chat not found for https://api.telegram.org/bot{bot_token}/sendMessage",
+                },
+            )
+        if mode_box[0] == "net_err":
+            raise httpx.ConnectError(f"Failed connecting to {request.url}", request=request)
+        return httpx.Response(429, json={"ok": False, "description": "Too Many Requests"})
+
+    sender = UniversalWebhookSender(transport=httpx.MockTransport(_handler))
+    cfg = {
+        "preset_type": "TELEGRAM",
+        "url": "https://api.telegram.org",
+        "secret": bot_token,
+        "params": {
+            "chat_id": "-100987654321",
+            "api_base_url": "https://api.telegram.org",
+            "message_thread_id": 88,
+        },
+    }
+
+    # 1. Single alert with special symbols: SH.600519, *ST, (QDII), <, >, &
+    single_env = NotificationEnvelope(
+        stage="INTRADAY",
+        is_batch_digest=False,
+        title="*ST茅台(QDII) <SH.600519> & 突破提醒",
+        summary_text="**SH.600519 *ST茅台(QDII)**\n现价 `1680.50`",
+        items=(
+            {
+                "security_uid": "SH.600519",
+                "name": "*ST茅台(QDII)<A&B>",
+                "price": 1680.5,
+                "price_decimals": 2,
+                "rule_name": "C > MA(C, 20) & V >= 2*REF(V,1)",
+                "detail": "日线 · QFQ",
+                "direction": "up",
+            },
+        ),
+        triggered_at_iso="2026-12-01 10:30:00",
+    )
+    await sender.send(cfg, single_env)
+    assert len(captured) == 1
+    req_url, req_json = captured[0]
+    assert req_url == f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    assert req_json["parse_mode"] == "HTML"
+    assert req_json["disable_web_page_preview"] is True
+    assert req_json["chat_id"] == "-100987654321"
+    assert req_json["message_thread_id"] == 88
+    assert "SH.600519" in req_json["text"]
+    assert "*ST茅台(QDII)&lt;A&amp;B&gt;" in req_json["text"]
+    assert "C &gt; MA(C, 20) &amp; V &gt;= 2*REF(V,1)" in req_json["text"]
+
+    # 2. Huge Batch Digest (>=3 items, 90 items) truncates cleanly on whole lines at 3800 watermark (< 4096)
+    many_items = tuple(
+        {
+            "security_uid": f"SH.60{i:04d}",
+            "name": f"*ST标的{i}(QDII)<X&Y>",
+            "price": 12.345,
+            "price_decimals": 3,
+            "rule_name": "放量站上MA120 & MACD金叉",
+            "detail": "日线 · QFQ",
+            "direction": "up",
+        }
+        for i in range(90)
+    )
+    batch_env = NotificationEnvelope(
+        stage="CLOSE",
+        is_batch_digest=True,
+        title="批量触发 90 项监控预警",
+        summary_text="\n".join(f"- SH.60{i:04d}" for i in range(90)),
+        items=many_items,
+        triggered_at_iso="2026-12-01 15:20:00",
+    )
+    await sender.send(cfg, batch_env)
+    batch_html = captured[1][1]["text"]
+    assert len(batch_html) < 4096
+    assert batch_html.count("<b>") == batch_html.count("</b>")
+    assert batch_html.count("<code>") == batch_html.count("</code>")
+    assert batch_html.count("<i>") == batch_html.count("</i>") == 1
+    assert "其余" in batch_html and "已省略" in batch_html
+
+    # 3. API error {"ok": false, "description": "..."} fails non-retryably and NEVER leaks Bot Token
+    mode_box[0] = "bad_chat_echo_token"
+    with pytest.raises(NotificationDeliveryError) as exc_tg_err:
+        await sender.send(cfg, single_env)
+    assert exc_tg_err.value.retryable is False
+    assert bot_token not in exc_tg_err.value.message
+    assert bot_token not in str(exc_tg_err.value)
+    assert exc_tg_err.value.__cause__ is None
+
+    # 4. Network ConnectError carrying request URL NEVER leaks Bot Token in exception message or cause
+    mode_box[0] = "net_err"
+    with pytest.raises(NotificationDeliveryError) as exc_net_err:
+        await sender.send(cfg, single_env)
+    assert exc_net_err.value.retryable is True
+    assert bot_token not in exc_net_err.value.message
+    assert exc_net_err.value.__cause__ is None
+
+    # 5. Private api_base_url SSRF block (DNS rebind to 10.0.0.25) NEVER leaks Bot Token
+    ssrf_cfg = {
+        **cfg,
+        "url": "https://rebind-internal.example.com",
+        "params": {**cfg["params"], "api_base_url": "https://rebind-internal.example.com"},
+    }
+    with pytest.raises(NotificationDeliveryError) as exc_ssrf:
+        await sender.send(ssrf_cfg, single_env)
+    assert exc_ssrf.value.code == "SSRF_BLOCKED_PRIVATE_IP"
+    assert bot_token not in exc_ssrf.value.message
+
+
+async def test_pushplus_and_bark_plugins_protocol_and_ssrf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_mock_public_dns(
+        monkeypatch,
+        {
+            "www.pushplus.plus": "121.40.246.120",
+            "api.day.app": "43.155.109.24",
+            "bark-public.example.com": "1.1.1.1",
+            "bark-private.example.com": "192.168.10.5",
+        },
+    )
+
+    pp_code_box: list[Any] = [200]
+    bark_reqs: list[tuple[str, dict[str, Any]]] = []
+    pp_reqs: list[tuple[str, dict[str, Any]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        if request.url.host == "www.pushplus.plus":
+            pp_reqs.append((str(request.url), payload))
+            c = pp_code_box[0]
+            return httpx.Response(200, json={"code": c, "msg": f"mock-{c}"})
+        bark_reqs.append((str(request.url), payload))
+        return httpx.Response(200, json={"code": 200, "message": "success"})
+
+    sender = UniversalWebhookSender(transport=httpx.MockTransport(_handler))
+    env = NotificationEnvelope(
+        stage="INTRADAY",
+        is_batch_digest=False,
+        title="贵州茅台 (SH.600519) 触发：站上 MA20",
+        summary_text="**SH.600519 贵州茅台**\n最新价格：`1688.00`\n命中规则：站上 MA20（日线 · QFQ）",
+        items=(
+            {
+                "security_uid": "SH.600519",
+                "name": "贵州茅台",
+                "price": 1688.0,
+                "rule_name": "站上 MA20",
+                "detail": "日线 · QFQ",
+            },
+        ),
+        triggered_at_iso="2026-12-01 11:00:00",
+    )
+
+    # PushPlus HTTP 200 + code 200 -> success
+    pp_cfg = {
+        "preset_type": "PUSHPLUS",
+        "url": "https://www.pushplus.plus/send",
+        "secret": "pp_secret_token_123456",
+        "params": {"topic": "quant_team"},
+    }
+    await sender.send(pp_cfg, env)
+    assert pp_reqs[0][0] == "https://www.pushplus.plus/send"
+    assert pp_reqs[0][1]["token"] == "pp_secret_token_123456"
+    assert pp_reqs[0][1]["template"] == "markdown"
+    assert pp_reqs[0][1]["topic"] == "quant_team"
+
+    # PushPlus HTTP 200 + code 900 -> non-retryable failure!
+    pp_code_box[0] = 900
+    with pytest.raises(NotificationDeliveryError) as exc_pp_900:
+        await sender.send(pp_cfg, env)
+    assert exc_pp_900.value.code == "PUSHPLUS_CODE_900"
+    assert exc_pp_900.value.retryable is False
+
+    # PushPlus HTTP 200 + code 500 -> retryable failure!
+    pp_code_box[0] = 500
+    with pytest.raises(NotificationDeliveryError) as exc_pp_500:
+        await sender.send(pp_cfg, env)
+    assert exc_pp_500.value.code == "PUSHPLUS_CODE_500"
+    assert exc_pp_500.value.retryable is True
+
+    # Bark trailing `/push/` normalization + plain text cleaning (`**` and `` ` `` removed)
+    bark_cfg = {
+        "preset_type": "BARK",
+        "url": "https://bark-public.example.com/push/",
+        "secret": "barkDeviceKey998877",
+        "params": {"server_url": "https://bark-public.example.com/push/"},
+    }
+    await sender.send(bark_cfg, env)
+    assert len(bark_reqs) == 1
+    assert bark_reqs[0][0] == "https://bark-public.example.com/push"
+    assert bark_reqs[0][1]["device_key"] == "barkDeviceKey998877"
+    assert bark_reqs[0][1]["group"] == "QPanel"
+    assert "**" not in bark_reqs[0][1]["body"]
+    assert "`" not in bark_reqs[0][1]["body"]
+    assert "SH.600519 贵州茅台" in bark_reqs[0][1]["body"]
+
+    # Bark private server_url SSRF block
+    bark_priv_cfg = {
+        **bark_cfg,
+        "url": "https://bark-private.example.com/push",
+        "params": {"server_url": "https://bark-private.example.com"},
+    }
+    with pytest.raises(NotificationDeliveryError) as exc_bark_ssrf:
+        await sender.send(bark_priv_cfg, env)
+    assert exc_bark_ssrf.value.code == "SSRF_BLOCKED_PRIVATE_IP"
+
+
+async def test_api_channels_crud_masking_edit_keepalive_toggle_and_outbox_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    _install_mock_public_dns(
+        monkeypatch,
+        {
+            "api.telegram.org": "149.154.167.220",
+            "www.pushplus.plus": "121.40.246.120",
+            "api.day.app": "43.155.109.24",
+            "bark-self.example.com": "1.1.1.1",
+        },
+    )
+
+    db_file = tmp_path / "channels_crud.sqlite3"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+
+    dispatched: list[tuple[str, dict[str, Any]]] = []
+    pp_return_code = [200]
+
+    def _mock_upstream(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        dispatched.append((str(request.url), body))
+        if request.url.host == "api.telegram.org":
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+        if request.url.host == "www.pushplus.plus":
+            return httpx.Response(200, json={"code": pp_return_code[0], "msg": "status"})
+        return httpx.Response(200, json={"code": 200, "message": "ok"})
+
+    real_notifier = UniversalWebhookSender(transport=httpx.MockTransport(_mock_upstream))
+    fake_tdx = FakeMarketProvider()
+    yesterday = date(2026, 11, 30)
+    today = date(2026, 12, 1)
+    for tf in (Timeframe.DAY, Timeframe.WEEK, Timeframe.MONTH):
+        for adj in (AdjustMode.QFQ, AdjustMode.NONE):
+            fake_tdx.klines[("SH.600519", tf, adj)] = _flat_then_breakout_bars(
+                "SH.600519", yesterday, Decimal("99.50")
+            )
+
+    clock = MarketClock(lambda: datetime(2026, 12, 1, 2, 35, 0, tzinfo=UTC))
+    settings = QPanelSettings(
+        app_env="test",
+        database_url=db_url,
+        enable_redis=False,
+        enable_akshare_aux=False,
+    )
+    container = AppContainer(settings, clock=clock, cn_provider=fake_tdx, notifier=real_notifier)
+    app = create_app(container)
+    await container.startup()
+
+    tg_token = "7987654321:AAHsuperSecretTelegramToken001122ZzYy"
+    pp_token = "ppLiveSecretToken889900xy"
+    bark_key = "k9m2SecretBarkKeyx7p1"
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            await client.post(
+                "/api/v1/auth/register",
+                json={"username": "opsadmin", "email": "ops@qpanel.dev", "password": "StrongPassword99!"},
+            )
+
+            # Reject private api_base_url and full URL in Bark Device Key
+            bad_tg = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "name": "私网TG",
+                    "preset_type": "TELEGRAM",
+                    "secret": tg_token,
+                    "params": {"chat_id": "-100123456", "api_base_url": "http://192.168.1.50:8081"},
+                },
+            )
+            assert bad_tg.status_code == 400
+            assert bad_tg.json()["error"]["code"] == "SSRF_BLOCKED_PRIVATE_IP"
+
+            bad_bark = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "name": "错误Bark",
+                    "preset_type": "BARK",
+                    "secret": "https://api.day.app/mykey/",
+                    "params": {},
+                },
+            )
+            assert bad_bark.status_code == 400
+            assert bad_bark.json()["error"]["code"] == "INVALID_BARK_KEY"
+
+            # 1. Create Telegram, PushPlus, and Bark channels
+            r_tg = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "name": "TG 实盘群",
+                    "preset_type": "TELEGRAM",
+                    "secret": tg_token,
+                    "params": {"chat_id": "-100123456", "message_thread_id": "12"},
+                },
+            )
+            assert r_tg.status_code == 200
+            tg_ch = r_tg.json()["data"]
+            assert tg_ch["secret_masked"] == "7987***ZzYy"
+            assert "Chat -100123456" in tg_ch["url_masked"]
+            assert tg_ch["params"] == {
+                "chat_id": "-100123456",
+                "api_base_url": "https://api.telegram.org",
+                "message_thread_id": 12,
+            }
+
+            r_pp = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "name": "PushPlus 微信",
+                    "preset_type": "PUSHPLUS",
+                    "secret": pp_token,
+                    "params": {"topic": "alpha_group"},
+                },
+            )
+            assert r_pp.status_code == 200
+            pp_ch = r_pp.json()["data"]
+            assert pp_ch["secret_masked"] == "ppLi***00xy"
+            assert pp_ch["params"] == {"topic": "alpha_group"}
+
+            r_bark = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "name": "Bark 手机",
+                    "preset_type": "BARK",
+                    "secret": bark_key,
+                    "params": {"server_url": "https://bark-self.example.com/push/"},
+                },
+            )
+            assert r_bark.status_code == 200
+            bark_ch = r_bark.json()["data"]
+            assert bark_ch["secret_masked"] == "k9m2***x7p1"
+            assert bark_ch["params"] == {"server_url": "https://bark-self.example.com"}
+            assert bark_ch["url_masked"] == "https://bark-self.example.com · Key k9m2***x7p1"
+
+            # 2. Masked list query NEVER exposes any plaintext secret
+            list_resp = await client.get("/api/v1/notifications/channels")
+            raw_list_text = list_resp.text
+            assert tg_token not in raw_list_text
+            assert pp_token not in raw_list_text
+            assert bark_key not in raw_list_text
+            for item in list_resp.json()["data"]:
+                assert "secret_masked" not in item["params"]
+
+            # 3. Edit Telegram Chat ID WITHOUT re-entering Bot Token -> keeps encrypted token & secret_masked
+            edit_tg = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "id": tg_ch["id"],
+                    "name": "TG 实盘群(新)",
+                    "preset_type": "TELEGRAM",
+                    "params": {"chat_id": "@qpanel_alerts"},
+                    "is_enabled": True,
+                },
+            )
+            assert edit_tg.status_code == 200
+            assert edit_tg.json()["data"]["secret_masked"] == "7987***ZzYy"
+            assert edit_tg.json()["data"]["params"]["chat_id"] == "@qpanel_alerts"
+            assert "message_thread_id" not in edit_tg.json()["data"]["params"]
+
+            # Reject clear_secret on dedicated channels
+            clear_tg = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "id": tg_ch["id"],
+                    "name": "TG 实盘群(新)",
+                    "preset_type": "TELEGRAM",
+                    "clear_secret": True,
+                    "params": {"chat_id": "@qpanel_alerts"},
+                },
+            )
+            assert clear_tg.status_code == 400
+            assert clear_tg.json()["error"]["code"] == "SECRET_REQUIRED"
+
+            # 4. Quick toggle off and back on (even when params is omitted) preserves params & secret
+            tog_off = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "id": tg_ch["id"],
+                    "name": "TG 实盘群(新)",
+                    "preset_type": "TELEGRAM",
+                    "is_enabled": False,
+                },
+            )
+            assert tog_off.status_code == 200 and tog_off.json()["data"]["is_enabled"] is False
+            assert tog_off.json()["data"]["params"]["chat_id"] == "@qpanel_alerts"
+
+            tog_on = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "id": tg_ch["id"],
+                    "name": "TG 实盘群(新)",
+                    "preset_type": "TELEGRAM",
+                    "params": tog_off.json()["data"]["params"],
+                    "is_enabled": True,
+                },
+            )
+            assert tog_on.status_code == 200 and tog_on.json()["data"]["is_enabled"] is True
+
+            # 5. Send test notifications across all 3 channels
+            for cid in (tg_ch["id"], pp_ch["id"], bark_ch["id"]):
+                t_res = await client.post(f"/api/v1/notifications/channels/{cid}/test")
+                assert t_res.status_code == 200, t_res.text
+
+            assert len(dispatched) == 3
+            assert dispatched[0][0] == f"https://api.telegram.org/bot{tg_token}/sendMessage"
+            assert dispatched[0][1]["chat_id"] == "@qpanel_alerts"
+            assert dispatched[1][0] == "https://www.pushplus.plus/send"
+            assert dispatched[1][1]["token"] == pp_token
+            assert dispatched[2][0] == "https://bark-self.example.com/push"
+            assert dispatched[2][1]["device_key"] == bark_key
+
+            # 6. Verify PushPlus HTTP 200 + {"code": 900} lands in NotificationLog as non-retryable FAILED
+            pp_return_code[0] = 900
+            await client.post("/api/v1/workspace/items", json={"security_uid": "SH.600519", "group_ids": []})
+            await client.post(
+                "/api/v1/alerts/rules",
+                json={
+                    "name": "PushPlus 900 错误码验证",
+                    "scope_type": "SINGLE",
+                    "security_uid": "SH.600519",
+                    "template_key": "PRICE_CROSS_UP_MA",
+                    "template_params": {"period": 120},
+                    "timeframe": "1d",
+                    "adjust_mode": "qfq",
+                    "trigger_stage": "INTRADAY",
+                    "rearm_mode": "DAILY",
+                    "channel_ids": [pp_ch["id"]],
+                },
+            )
+            fake_tdx.quotes["SH.600519"] = QuoteTick(
+                security_uid="SH.600519",
+                trade_date=today,
+                open=Decimal("99.80"),
+                high=Decimal("104.00"),
+                low=Decimal("99.50"),
+                price=Decimal("103.50"),
+                prev_close=Decimal("99.50"),
+                volume=Decimal("30000"),
+                amount=Decimal("3100000"),
+                observed_at=clock.now_utc(),
+            )
+            await container.scheduler.run_intraday_cycle(force=True)
+            logs = (await client.get("/api/v1/notifications/logs")).json()["data"]
+            assert len(logs) == 1
+            assert logs[0]["status"] == "FAILED"
+            assert logs[0]["error_code"] == "PUSHPLUS_CODE_900"
+
+            # 7. Short secret masking (<=4 chars never exposes plaintext) & Feishu Card <-> Text edit keepalive + clear_secret priority
+            r_fs = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "name": "飞书短签通道",
+                    "preset_type": "FEISHU_CARD",
+                    "url": "https://bark-self.example.com/hook/feishu1",
+                    "secret": "1234",
+                },
+            )
+            assert r_fs.status_code == 200
+            fs_ch = r_fs.json()["data"]
+            assert fs_ch["secret_masked"] == "***"
+            assert fs_ch["has_secret"] is True
+
+            # Switch FEISHU_CARD -> FEISHU_TEXT while leaving URL & Secret empty -> preserves both
+            r_fs_edit = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "id": fs_ch["id"],
+                    "name": "飞书纯文本通道",
+                    "preset_type": "FEISHU_TEXT",
+                },
+            )
+            assert r_fs_edit.status_code == 200
+            assert r_fs_edit.json()["data"]["has_secret"] is True
+            assert r_fs_edit.json()["data"]["secret_masked"] == "***"
+
+            # clear_secret=True takes priority even if residual secret string was passed
+            r_fs_clear = await client.post(
+                "/api/v1/notifications/channels",
+                json={
+                    "id": fs_ch["id"],
+                    "name": "飞书无签通道",
+                    "preset_type": "FEISHU_TEXT",
+                    "secret": "residual",
+                    "clear_secret": True,
+                },
+            )
+            assert r_fs_clear.status_code == 200
+            assert r_fs_clear.json()["data"]["has_secret"] is False
     finally:
         await container.shutdown()
