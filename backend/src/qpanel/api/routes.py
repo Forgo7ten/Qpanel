@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -364,27 +365,32 @@ def create_api_router() -> APIRouter:
     ) -> dict[str, Any]:
         try:
             tf = Timeframe(timeframe)
-            if tf == Timeframe.MIN1:
-                raise ValueError("K线详情图仅支持 1d / 1w / 1M")
-            adj = AdjustMode(adjust)
+            raw_adj = AdjustMode(adjust)
+            eff_adj = AdjustMode.NONE if tf == Timeframe.MIN1 else raw_adj
             sec_meta = await container.sync_service.get_or_register_security(security_uid)
             await container.sync_service.bootstrap_security_if_empty(sec_meta.security_uid)
-            bundle = await container.indicator_service.build_chart_bundle(
-                security_uid,
-                timeframe=tf,
-                adjust_mode=adj,
-                limit=limit,
-            )
             none_bars = await container.sync_service.load_bars_with_intraday(
-                security_uid, timeframe=Timeframe.DAY, adjust_mode=AdjustMode.NONE, limit=30
+                sec_meta.security_uid, timeframe=Timeframe.DAY, adjust_mode=AdjustMode.NONE, limit=30
             )
-            quote = await container.sync_service.get_cached_quote(security_uid)
+            quote = await container.sync_service.get_cached_quote(sec_meta.security_uid)
+            price_decimals = infer_price_decimals(sec_meta.asset_type, none_bars, quote)
+            bundle = await container.indicator_service.build_chart_bundle(
+                sec_meta.security_uid,
+                timeframe=tf,
+                adjust_mode=eff_adj,
+                limit=min(limit, 240) if tf == Timeframe.MIN1 else limit,
+                asset_type=sec_meta.asset_type,
+                price_decimals=price_decimals,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail={"code": "INVALID_PARAM", "message": str(exc)}) from exc
-        ref_price = none_bars[-1].close if none_bars else None
-        price_decimals = infer_price_decimals(sec_meta.asset_type, none_bars, quote)
-        dividends = await container.sync_service.get_ttm_dividend_info(security_uid, ref_price)
-        related_rules = await container.alert_service.list_rules(user.id, security_uid=security_uid)
+        ref_price = (
+            Decimal(str(bundle["bars"][-1]["close"]))
+            if (tf == Timeframe.MIN1 and not none_bars and bundle.get("bars"))
+            else (none_bars[-1].close if none_bars else None)
+        )
+        dividends = await container.sync_service.get_ttm_dividend_info(sec_meta.security_uid, ref_price)
+        related_rules = await container.alert_service.list_rules(user.id, security_uid=sec_meta.security_uid)
         return {
             "success": True,
             "data": {

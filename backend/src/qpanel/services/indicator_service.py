@@ -26,9 +26,12 @@ from qpanel.core.cache import CacheBackend
 from qpanel.core.clock import FLOAT_EPSILON, finite_or_none, sanitize_json_payload
 from qpanel.domain.models import (
     AdjustMode,
+    AssetType,
     DividendRecord,
     KlineBarData,
+    Market,
     Timeframe,
+    infer_cn_asset_type,
     infer_price_decimals,
     parse_security_uid,
 )
@@ -379,13 +382,160 @@ class IndicatorService:
         timeframe: Timeframe,
         adjust_mode: AdjustMode,
         limit: int = 450,
+        asset_type: AssetType | str | None = None,
+        price_decimals: int | None = None,
     ) -> dict[str, Any]:
-        """Return K-line bars + MA5/10/20/30/60/120/250 + BOLL + MACD/KDJ/RSI."""
+        """Return chart bars + overlays (`AVGP` for 1m, `MA`/`BOLL` for 1d/1w/1M) + `MACD`/`KDJ`/`RSI`."""
+        mkt, code, uid = parse_security_uid(security_uid)
+        eff_asset_type = (
+            asset_type
+            if asset_type is not None
+            else (
+                infer_cn_asset_type(mkt, code)
+                if mkt in (Market.SH, Market.SZ, Market.BJ)
+                else AssetType.STOCK
+            )
+        )
+
+        if timeframe == Timeframe.MIN1:
+            raw_min_bars = await self._sync.load_bars_with_intraday(
+                uid, timeframe=Timeframe.MIN1, adjust_mode=AdjustMode.NONE, limit=240
+            )
+            if not raw_min_bars:
+                return {
+                    "bars": [],
+                    "overlays": {},
+                    "sub_indicators": {},
+                    "projected_lines": [],
+                    "prev_close": None,
+                    "session_date": None,
+                    "session_status": None,
+                }
+            persisted_1d_none = await self._sync.load_persisted_bars(
+                uid, timeframe=Timeframe.DAY, adjust_mode=AdjustMode.NONE, limit=30
+            )
+            persisted_1d_qfq = await self._sync.load_persisted_bars(
+                uid, timeframe=Timeframe.DAY, adjust_mode=AdjustMode.QFQ, limit=30
+            )
+            divs_map = await self._sync.get_dividends_batch([uid])
+            quote = await self._sync.get_cached_quote(uid)
+            calibrated_bars, session_dt, session_status, prev_close_dec = (
+                await self._sync.calibrate_fenshi_session(
+                    raw_min_bars,
+                    unadjusted_1d_bars=persisted_1d_none,
+                    qfq_1d_bars=persisted_1d_qfq,
+                    dividend_events=divs_map.get(uid, ()),
+                    quote=quote,
+                )
+            )
+            if not calibrated_bars:
+                return {
+                    "bars": [],
+                    "overlays": {},
+                    "sub_indicators": {},
+                    "projected_lines": [],
+                    "prev_close": None,
+                    "session_date": None,
+                    "session_status": None,
+                }
+
+            eff_decimals = (
+                price_decimals
+                if price_decimals is not None
+                else infer_price_decimals(eff_asset_type, persisted_1d_none, quote)
+            )
+            avg_prec = max(4, eff_decimals)
+            macd_prec = max(3, eff_decimals + 1) if eff_decimals >= 3 else 3
+
+            ctx = bars_to_eval_context(calibrated_bars)
+            eff_limit = min(max(1, limit), 240)
+            slice_idx = max(0, len(calibrated_bars) - eff_limit)
+            sliced_bars = calibrated_bars[slice_idx:]
+
+            avgp_overlay: list[float | None] = []
+            for b in sliced_bars:
+                c_f = float(b.close)
+                if b.avg_price is None or b.avg_price <= 0 or c_f <= FLOAT_EPSILON:
+                    avgp_overlay.append(None)
+                    continue
+                avg_f = float(b.avg_price)
+                if abs(avg_f - c_f) / c_f > 0.35:
+                    avgp_overlay.append(None)
+                else:
+                    avgp_overlay.append(finite_or_none(avg_f, avg_prec))
+
+            dif = calc_ema(ctx.close, 12) - calc_ema(ctx.close, 26)
+            dea = calc_ema(dif, 9)
+            hist = (dif - dea) * 2.0
+
+            rsv = np.full(ctx.length, np.nan, dtype=np.float64)
+            if ctx.length >= 9:
+                w_l = np.lib.stride_tricks.sliding_window_view(ctx.low, 9)
+                w_h = np.lib.stride_tricks.sliding_window_view(ctx.high, 9)
+                llv = np.min(w_l, axis=-1)
+                hhv = np.max(w_h, axis=-1)
+                span = hhv - llv
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    rsv[8:] = np.where(span > FLOAT_EPSILON, (ctx.close[8:] - llv) / span * 100.0, 50.0)
+            k_arr = calc_tdx_sma(rsv, 3, 1)
+            d_arr = calc_tdx_sma(k_arr, 3, 1)
+            j_arr = 3.0 * k_arr - 2.0 * d_arr
+            rsi_arr = self._compute_rsi_series(ctx.close, 14)
+
+            return sanitize_json_payload(
+                {
+                    "bars": [
+                        {
+                            "date": b.bar_label or b.bar_date.isoformat(),
+                            "open": float(b.open),
+                            "high": float(b.high),
+                            "low": float(b.low),
+                            "close": float(b.close),
+                            "volume": float(b.volume),
+                            "is_dynamic": b.is_intraday_dynamic,
+                        }
+                        for b in sliced_bars
+                    ],
+                    "overlays": {"AVGP": avgp_overlay},
+                    "sub_indicators": {
+                        "MACD": {
+                            "dif": [finite_or_none(v, macd_prec) for v in dif[slice_idx:]],
+                            "dea": [finite_or_none(v, macd_prec) for v in dea[slice_idx:]],
+                            "hist": [finite_or_none(v, macd_prec) for v in hist[slice_idx:]],
+                        },
+                        "KDJ": {
+                            "k": [finite_or_none(v, 2) for v in k_arr[slice_idx:]],
+                            "d": [finite_or_none(v, 2) for v in d_arr[slice_idx:]],
+                            "j": [finite_or_none(v, 2) for v in j_arr[slice_idx:]],
+                        },
+                        "RSI": {
+                            "rsi14": [finite_or_none(v, 2) for v in rsi_arr[slice_idx:]],
+                        },
+                    },
+                    "projected_lines": [],
+                    "prev_close": (
+                        finite_or_none(float(prev_close_dec), eff_decimals)
+                        if prev_close_dec is not None
+                        else None
+                    ),
+                    "session_date": session_dt.isoformat() if session_dt is not None else None,
+                    "session_status": session_status,
+                }
+            )
+
         bars = await self._sync.load_bars_with_intraday(
-            security_uid, timeframe=timeframe, adjust_mode=adjust_mode, limit=max(limit + 260, 520)
+            uid, timeframe=timeframe, adjust_mode=adjust_mode, limit=max(limit + 260, 520)
         )
         if not bars:
-            return {"bars": [], "overlays": {}, "sub_indicators": {}, "projected_lines": []}
+            return {
+                "bars": [],
+                "overlays": {},
+                "sub_indicators": {},
+                "projected_lines": [],
+                "prev_close": None,
+                "session_date": None,
+                "session_status": None,
+            }
 
         ctx = bars_to_eval_context(bars)
         slice_idx = max(0, len(bars) - limit)
@@ -462,6 +612,9 @@ class IndicatorService:
                     },
                 },
                 "projected_lines": projected_lines,
+                "prev_close": None,
+                "session_date": None,
+                "session_status": None,
             }
         )
 

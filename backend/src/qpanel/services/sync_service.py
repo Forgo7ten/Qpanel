@@ -14,7 +14,11 @@ from sqlalchemy import delete, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from qpanel.adapters.providers.router import MarketDataRouter
-from qpanel.adapters.providers.translator import CORE_CN_INDICES, make_pinyin_abbr
+from qpanel.adapters.providers.translator import (
+    CORE_CN_INDICES,
+    make_pinyin_abbr,
+    normalize_fenshi_hhmm,
+)
 from qpanel.core.cache import CacheBackend
 from qpanel.core.clock import (
     CN_EOD_READY_TIME,
@@ -641,6 +645,170 @@ class SyncService:
                     self._minutes_memo[u] = (ts, pts)
                 out[u] = pts[-limit:]
         return out
+
+    async def resolve_latest_open_trading_day(self, before_or_on: date) -> date:
+        """Locate the most recent open CN trading day on or before `before_or_on` (lookback up to 15 days)."""
+        cand = before_or_on
+        for _ in range(16):
+            if await self.is_cn_trading_day(cand):
+                return cand
+            cand -= timedelta(days=1)
+        while cand.weekday() >= 5:
+            cand -= timedelta(days=1)
+        return cand
+
+    async def calibrate_fenshi_session(
+        self,
+        bars: Sequence[KlineBarData],
+        *,
+        unadjusted_1d_bars: Sequence[KlineBarData] = (),
+        qfq_1d_bars: Sequence[KlineBarData] = (),
+        dividend_events: Sequence[DividendRecord] = (),
+        quote: QuoteTick | None = None,
+    ) -> tuple[list[KlineBarData], date | None, str | None, Decimal | None]:
+        """Calibrate single-day 1m fenshi bars (`session_date`, `session_status`, `bar_label`, `prev_close`) via Shanghai MarketClock."""
+        if not bars:
+            return [], None, None, None
+
+        now_sh = self._clock.market_now(Market.SH)
+        today_sh = now_sh.date()
+        now_hhmm = now_sh.strftime("%H:%M")
+        is_today_open = await self.is_cn_trading_day(today_sh)
+
+        official_1d = sorted(
+            (b for b in unadjusted_1d_bars if not b.is_intraday_dynamic and b.close > 0),
+            key=lambda b: b.bar_date,
+        )
+        official_qfq_1d = sorted(
+            (b for b in qfq_1d_bars if not b.is_intraday_dynamic and b.close > 0),
+            key=lambda b: b.bar_date,
+        )
+        none_by_dt = {b.bar_date: b for b in official_1d}
+        qfq_by_dt = {b.bar_date: b for b in official_qfq_1d}
+        div_by_ex = {d.ex_date: d.cash_per_share for d in dividend_events if d.cash_per_share > 0}
+
+        def _prev_official_close(before_dt: date) -> Decimal | None:
+            # 1. If official EOD bars up to `before_dt` exist and QFQ matches NONE on `before_dt`,
+            #    the prior QFQ close equals the exact exchange ex-rights / ex-dividend baseline!
+            curr_none = none_by_dt.get(before_dt)
+            curr_qfq = qfq_by_dt.get(before_dt)
+            if (
+                curr_none is not None
+                and curr_qfq is not None
+                and abs(curr_qfq.close - curr_none.close) <= Decimal("0.005")
+            ):
+                for qb in reversed(official_qfq_1d):
+                    if qb.bar_date < before_dt:
+                        return qb.close
+
+            # 2. Otherwise use latest unadjusted close prior to `before_dt`, deducting any cash dividend ex-dated on `before_dt`
+            raw_prev: Decimal | None = None
+            for b in reversed(official_1d):
+                if b.bar_date < before_dt:
+                    raw_prev = b.close
+                    break
+            if raw_prev is not None and before_dt in div_by_ex:
+                adjusted = raw_prev - div_by_ex[before_dt]
+                if adjusted > 0:
+                    return _quant4(adjusted)
+            return raw_prev
+
+        def _latest_official_date_on_or_before(max_dt: date) -> date | None:
+            for b in reversed(official_1d):
+                if b.bar_date <= max_dt:
+                    return b.bar_date
+            return None
+
+        hhmms = [normalize_fenshi_hhmm(b.bar_label, idx) for idx, b in enumerate(bars)]
+        last_hhmm = hhmms[-1]
+
+        session_date: date
+        session_status: str
+        prev_close: Decimal | None
+
+        if is_today_open and "09:30" <= now_hhmm < "15:00":
+            is_susp = bool(quote is not None and quote.is_suspended)
+            is_stale_packet = now_hhmm < "14:57" and len(bars) >= 235 and last_hhmm == "15:00"
+            if is_susp or is_stale_packet:
+                prev_open = await self.resolve_latest_open_trading_day(today_sh - timedelta(days=1))
+                session_date = (
+                    (_latest_official_date_on_or_before(prev_open) or prev_open)
+                    if is_susp
+                    else prev_open
+                )
+                session_status = "suspended" if is_susp else "closed"
+                prev_close = _prev_official_close(session_date)
+            else:
+                session_date = today_sh
+                session_status = "live"
+                if (
+                    quote is not None
+                    and quote.trade_date == today_sh
+                    and quote.prev_close is not None
+                    and quote.prev_close > 0
+                ):
+                    prev_close = quote.prev_close
+                else:
+                    prev_close = _prev_official_close(today_sh)
+        elif is_today_open and now_hhmm >= "15:00":
+            if quote is not None and quote.is_suspended:
+                prev_open = await self.resolve_latest_open_trading_day(today_sh - timedelta(days=1))
+                session_date = _latest_official_date_on_or_before(prev_open) or prev_open
+                session_status = "suspended"
+                prev_close = _prev_official_close(session_date)
+            else:
+                session_date = today_sh
+                session_status = "closed"
+                if (
+                    quote is not None
+                    and quote.trade_date == today_sh
+                    and quote.prev_close is not None
+                    and quote.prev_close > 0
+                ):
+                    prev_close = quote.prev_close
+                else:
+                    prev_close = _prev_official_close(session_date)
+        elif is_today_open:
+            # Pre-open (00:00 <= HH:MM < 09:30): align to previous open trading day, never use today's auction pre_close
+            prev_open = await self.resolve_latest_open_trading_day(today_sh - timedelta(days=1))
+            session_date = (
+                (_latest_official_date_on_or_before(prev_open) or prev_open)
+                if (quote is not None and quote.is_suspended)
+                else prev_open
+            )
+            session_status = "pre_open"
+            prev_close = _prev_official_close(session_date)
+        else:
+            # Weekends and official holidays
+            latest_open = await self.resolve_latest_open_trading_day(today_sh - timedelta(days=1))
+            is_susp = bool(quote is not None and quote.is_suspended)
+            session_date = (
+                (_latest_official_date_on_or_before(latest_open) or latest_open)
+                if is_susp
+                else latest_open
+            )
+            session_status = "suspended" if is_susp else "closed"
+            prev_close = _prev_official_close(session_date)
+
+        calibrated = [
+            KlineBarData(
+                security_uid=b.security_uid,
+                timeframe=Timeframe.MIN1,
+                adjust_mode=AdjustMode.NONE,
+                bar_date=session_date,
+                open=b.open,
+                high=b.high,
+                low=b.low,
+                close=b.close,
+                volume=b.volume,
+                amount=b.amount,
+                is_intraday_dynamic=b.is_intraday_dynamic,
+                avg_price=b.avg_price,
+                bar_label=f"{session_date.isoformat()} {hhmm}",
+            )
+            for b, hhmm in zip(bars, hhmms, strict=True)
+        ]
+        return calibrated, session_date, session_status, prev_close
 
     async def load_bars_with_intraday(
         self,

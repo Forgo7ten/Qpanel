@@ -47,7 +47,7 @@ qpanel/
 │       │   ├── auth/                 # 登录与注册认证视图
 │       │   ├── layout/               # 顶部单行导航栏、Ctrl+K 全局证券搜索弹窗
 │       │   ├── watch-table/          # TanStack Table + @dnd-kit 动态列、紧凑双行单元格与展开参考开关
-│       │   ├── stock-drawer/         # 右侧滑出个股 K 线、PMA 预测均线与分红详情抽屉
+│       │   ├── stock-drawer/         # 右侧滑出个股当日分时（AVGP 均价线）、多周期 K 线与分红详情抽屉
 │       │   ├── chart-adapter/        # StockChartPort 图表契约与 KlineChartsAdapter 实现
 │       │   ├── formula-modal/        # [内置指标 | 自定义公式] 双标签与单股试算预览弹窗
 │       │   ├── alerts/               # 三级作用域预警规则管理与批量操作面板
@@ -76,7 +76,7 @@ qpanel/
    - **行情数据源契约**（`ports/market_data.py`）：采用“原始行情源适配器（`RawMarketFeedPort`，主源 `TdxEltdxAdapter`、低频辅助 `AkshareAuxAdapter`）→ 通达信标准中间数据格式（`TdxCanonicalQuote` / `TdxCanonicalBar` / `TdxCanonicalCapitalChange` / `TdxCanonicalSecurity`，统一采用 `exchange + code`、价格单位元、成交量单位手、每 10 股税前现金分红与送配股量纲）→ 标准中间转换器（`CanonicalMarketTranslator` 实现 `MarketDataProvider`，统一执行 `Decimal` 精度量化、单只异常证券跳过保护与权息摘要哈希计算）→ 多市场路由器（`MarketDataRouter`）”两段式结构；扩展或替换上游行情 SDK 仅需实现 `RawMarketFeedPort`。
    - **公式算子与预判算法契约**（`ports/formula_operator.py`）：麦语言 `AST` 编译器（禁止 `eval / exec`，强制拓扑环检测、AST 节点数上限与 `1..1000` 周期参数校验）与向量化算子注册表（含 `MA`、`EMA`、`SMA`、`PMA` 下一周期预测均线、`CROSS_ETA` 线性回归斜率预计交汇周期等独立可替换插件）。
    - **通知发送通道契约**（`ports/notifier.py`）：通用 Webhook 发送适配器，发送前解析目标域名并拦截回环地址、局域网/容器私网段及保留非公网 IP（`SSRF` 防护），禁用重定向并限制请求超时与响应读取大小，内置飞书彩色交互卡片模板与 `HMAC-SHA256` 签名。
-   - **前端图表适配契约**（`frontend/src/components/chart-adapter/StockChartPort.ts`）：隔离业务抽屉与底层图表库，统一接收预热后的多周期双复权 K 线、主副图指标序列与 `PMA` 预测参考线。
+   - **前端图表适配契约**（`frontend/src/components/chart-adapter/StockChartPort.ts`）：隔离业务抽屉与底层图表库，统一接收单日分时序列（含黄色均价线 `AVGP` 与昨收基准线）及预热后的多周期双复权 K 线、主副图指标序列。
 2. **依赖注入装配（`core/container.py`）**：所有核心业务 `Service` 与基础设施客户端（缓存 `CacheBackend`、绑定交易所时区的 `MarketClock`、异步事件总线 `EventBus`、凭据加解密 `SecretVault`）统一由 `AppContainer` 实例化并注入路由与调度器，禁止在业务函数内硬编码全局单例，支持基于 `typing.Protocol` 结构化子类型横向扩展多实现。
 3. **模块数据隔离与金融数值边界**：`api/` 路由层不直接编写 `SQLAlchemy` 查询；各业务 `Service` 仅维护自身管辖表，跨模块状态联动通过公开 `Service` 方法或 `EventBus` 完成。数据库价格采用 `Decimal / NUMERIC(18, 4)`，股票与 ETF 展示小数位根据最近未复权行情与资产基准动态推断为 `2~4` 位（普通 A 股 `2` 位、场内 ETF 如 `SH.513530` 自动 `3` 位）；NumPy 向量计算开启 `errstate` 将除零与窗口不足转为 `NaN`，比较运算带 `1e-8` 容差，API 出口统一将 `NaN / ±Inf` 转换为 `null`；交易日 `09:25` 前未定盘集合竞价数据与 `volume == 0` 停牌股快照不拼入动态 K 线。
 4. **领域事件驱动**：盘中快照更新、正式收盘 K 线入库、除权除息 `qfq` 历史序列原子重刷与预警触发均向 `EventBus` 发布领域事件，驱动指标缓存失效与 `SSE` 实时事件流推送（采用同源 `HttpOnly Cookie` 鉴权，写操作校验跨站 `CSRF` 来源）。

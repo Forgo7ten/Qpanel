@@ -1,6 +1,8 @@
 export type AdjustMode = "qfq" | "none";
 export type Timeframe = "1d" | "1w" | "1M";
+export type ChartTimeframe = "1m" | Timeframe;
 export type AlertTimeframe = "1m" | Timeframe;
+export type IntradaySessionStatus = "live" | "closed" | "pre_open" | "suspended";
 
 export interface UserPreferences {
   theme: "dark" | "light";

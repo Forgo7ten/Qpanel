@@ -5,6 +5,8 @@ import type {
   AlertTemplateInfo,
   AlertTimeframe,
   AuthUser,
+  ChartTimeframe,
+  IntradaySessionStatus,
   NotificationLogItem,
   SecuritySearchHit,
   Timeframe,
@@ -116,7 +118,7 @@ export const api = {
   searchSecurities: (q: string) =>
     request<SecuritySearchHit[]>(`/securities/search?q=${encodeURIComponent(q)}&limit=20`),
 
-  getSecurityChart: (uid: string, timeframe: Timeframe, adjust: AdjustMode) =>
+  getSecurityChart: (uid: string, timeframe: ChartTimeframe, adjust: AdjustMode) =>
     request<{
       bars: Array<{
         date: string;
@@ -130,6 +132,9 @@ export const api = {
       overlays: Record<string, Array<number | null>>;
       sub_indicators: Record<string, Record<string, Array<number | null>>>;
       projected_lines: Array<{ key: string; label: string; price: number; period: number }>;
+      prev_close: number | null;
+      session_date: string | null;
+      session_status: IntradaySessionStatus | null;
       dividends: {
         ttm_cash: number;
         ttm_yield_pct: number | null;

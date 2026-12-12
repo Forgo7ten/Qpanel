@@ -94,6 +94,26 @@ def _to_dec(val: object, default: Decimal = Decimal("0")) -> Decimal:
     return raw.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
 
+def normalize_fenshi_hhmm(raw_label: object, fallback_idx: int = 0) -> str:
+    """Extract clean `HH:MM` time string from raw fenshi label or derive from 0-based session slot."""
+    text = str(raw_label or "").strip()
+    if text:
+        for token in reversed(text.replace("T", " ").split()):
+            parts = token.split(":")
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                hh, mm = int(parts[0]), int(parts[1])
+                if 0 <= hh <= 23 and 0 <= mm <= 59:
+                    return f"{hh:02d}:{mm:02d}"
+    idx = max(0, fallback_idx)
+    if idx < 120:
+        total_min = 9 * 60 + 31 + idx
+    elif idx < 240:
+        total_min = 13 * 60 + 1 + (idx - 120)
+    else:
+        total_min = 15 * 60
+    return f"{total_min // 60:02d}:{total_min % 60:02d}"
+
+
 class CanonicalMarketTranslator:
     """Unified intermediate translation layer (`RawMarketFeedPort` -> `MarketDataProvider`).
 
@@ -281,28 +301,25 @@ class CanonicalMarketTranslator:
                 pts = norm_min.get(tdx_code) or norm_min.get(tdx_code[2:])
                 if not pts:
                     continue
-                last_lbl = str(pts[-1].time_label).strip()
+                last_lbl = normalize_fenshi_hhmm(pts[-1].time_label, len(pts) - 1)
                 inferred_dt = today_sh
                 if pts[-1].trade_date is None:
                     if today_sh.weekday() >= 5 or now_hhmm < "09:30":
                         inferred_dt = prev_day
-                    elif (
-                        now_hhmm < "15:00"
-                        and len(last_lbl) == 5
-                        and last_lbl[2] == ":"
-                        and last_lbl > max(max_valid_hhmm, tol_hhmm)
-                    ):
+                    elif now_hhmm < "15:00" and last_lbl > max(max_valid_hhmm, tol_hhmm):
                         # Pre-open / early session still receiving yesterday's 15:00 dateless fenshi packet
                         inferred_dt = prev_day
                 built_pts: list[KlineBarData] = []
-                for pt in pts:
+                for pt_idx, pt in enumerate(pts):
                     try:
                         p_dec = _to_dec(pt.price)
-                        avg_dec = _to_dec(pt.avg_price)
-                        if p_dec <= 0 or avg_dec <= 0:
+                        if p_dec <= 0:
                             continue
+                        avg_raw = _to_dec(pt.avg_price) if pt.avg_price is not None else Decimal("0")
+                        avg_dec = avg_raw if avg_raw > 0 else None
                         b_dt = pt.trade_date or inferred_dt
                         vol_dec = _to_dec(pt.volume_lots)
+                        hhmm = normalize_fenshi_hhmm(pt.time_label, pt_idx)
                         built_pts.append(
                             KlineBarData(
                                 security_uid=uid,
@@ -317,7 +334,7 @@ class CanonicalMarketTranslator:
                                 amount=None,
                                 is_intraday_dynamic=True,
                                 avg_price=avg_dec,
-                                bar_label=f"{b_dt.isoformat()} {pt.time_label}",
+                                bar_label=f"{b_dt.isoformat()} {hhmm}",
                             )
                         )
                     except Exception:
